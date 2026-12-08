@@ -10,7 +10,6 @@ use crate::{
 };
 use base64::Engine;
 use sha2::{Digest, Sha256, Sha512};
-use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -25,7 +24,7 @@ pub struct AccountPreKeyBundle {
     /// Current hybrid signed pre-key (X25519 + last-resort ML-KEM-1024) and its signature.
     pub spk: SignedPreKeyPublic,
     /// Newly unpublished signed hybrid one-time pre-keys (X25519 + ML-KEM-1024).
-    pub otpks: HashMap<u32, OneTimePreKeyPublic>,
+    pub otpks: Vec<OneTimePreKeyPublic>,
 }
 
 /// A user account in the Signal Protocol ecosystem.
@@ -67,7 +66,7 @@ impl Account {
     /// not-yet-published one-time pre-keys, marking those one-time pre-keys as
     /// published.
     ///
-    /// Calling this method a second time will return an empty `otpks` map so
+    /// Calling this method a second time will return an empty `otpks` list so
     /// already-handed-out keys cannot be accidentally re-listed on the server.
     /// To upload fresh one-time pre-keys later, call [`Self::replenish_otpks`].
     /// Persist the account once the returned bundle is accepted by the server.
@@ -276,7 +275,7 @@ impl Account {
     pub fn replenish_otpks(
         &mut self,
         server_remaining: usize,
-    ) -> HashMap<u32, OneTimePreKeyPublic> {
+    ) -> Vec<OneTimePreKeyPublic> {
         self.otpk_store.replenish(
             server_remaining,
             self.config.min_otpks,
@@ -397,12 +396,8 @@ mod tests {
 
     fn create_test_pkb_with_otpk(account: &mut Account) -> (PreKeyBundle, u32) {
         let pkb = account.prekey_bundle();
-        let (otpk_id, otpk) = pkb
-            .otpks
-            .iter()
-            .next()
-            .map(|(id, key)| (*id, key.clone()))
-            .unwrap();
+        let otpk = pkb.otpks.into_iter().next().unwrap();
+        let otpk_id = otpk.id;
         let bundle = PreKeyBundle::new(pkb.identity, pkb.spk, Some(otpk));
         (bundle, otpk_id)
     }
@@ -418,7 +413,7 @@ mod tests {
 
         let first = a.prekey_bundle();
         assert!(!first.otpks.is_empty(), "otpks should have been generated");
-        let otpk = first.otpks.values().next().cloned();
+        let otpk = first.otpks.into_iter().next();
         let pkb = PreKeyBundle::new(first.identity, first.spk, otpk);
         assert!(pkb.verify().is_ok(), "pkb should have valid signatures");
 
@@ -551,16 +546,15 @@ mod tests {
         let mut bob = Account::new(None);
 
         let published = bob.prekey_bundle();
-        let all_otpk_ids: Vec<u32> = published.otpks.keys().copied().collect();
+        let all_otpk_ids: Vec<u32> = published.otpks.iter().map(|key| key.id).collect();
         let initial_count = bob.otpk_store.count();
         assert_eq!(initial_count, bob.config.max_otpks);
 
         // Honest Alice claims one OTPK before Mallory's flood arrives.
-        let honest_otpk_id = all_otpk_ids[0];
         let honest_bundle = PreKeyBundle::new(
             published.identity,
             published.spk.clone(),
-            published.otpks.get(&honest_otpk_id).cloned(),
+            published.otpks.first().cloned(),
         );
         let mut alice_session = alice.create_outbound_session(&honest_bundle).unwrap();
         let alice_msg = alice_session.encrypt(b"from honest alice").unwrap();
@@ -741,7 +735,7 @@ mod tests {
         // Server is empty (0 remaining) even though Bob still retains 55 local keys.
         let refill = bob.replenish_otpks(0);
         assert_eq!(refill.len(), max_otpks);
-        for key in refill.values() {
+        for key in &refill {
             assert!(key.verify(&bob.ik_public().signing_public).is_ok());
         }
     }

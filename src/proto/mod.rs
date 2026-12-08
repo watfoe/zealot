@@ -674,7 +674,7 @@ mod tests {
 
     fn create_test_bundle(account: &mut Account) -> PreKeyBundle {
         let bundle = account.prekey_bundle();
-        let otpk = bundle.otpks.values().next().cloned();
+        let otpk = bundle.otpks.into_iter().next();
         PreKeyBundle::new(bundle.identity, bundle.spk, otpk)
     }
 

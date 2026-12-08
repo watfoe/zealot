@@ -11,7 +11,7 @@ fn get_session() -> Session {
     let b_public = PreKeyBundle::new(
         b_bundle.identity,
         b_bundle.spk,
-        b_bundle.otpks.values().next().cloned(),
+        b_bundle.otpks.into_iter().next(),
     );
 
     a.create_outbound_session(&b_public).expect("Setup failed")

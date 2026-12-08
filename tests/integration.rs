@@ -8,7 +8,7 @@ mod integration_tests {
     /// hybrid signed pre-key, plus at most one claimed hybrid one-time pre-key.
     fn create_test_pkb(account: &mut Account) -> PreKeyBundle {
         let pkb = account.prekey_bundle();
-        let otpk = pkb.otpks.values().next().cloned();
+        let otpk = pkb.otpks.into_iter().next();
         PreKeyBundle::new(pkb.identity, pkb.spk, otpk)
     }
 

@@ -56,8 +56,7 @@ let bob_bundle = bob.prekey_bundle();
 // your transport rather than to this crate, so you assemble the result here.
 let claimed_otpk = bob_bundle
     .otpks
-    .values()
-    .next()
+    .first()
     .expect("Bob published at least one one-time pre-key");
 
 let bob_prekey_bundle = PreKeyBundle::try_from_bytes(

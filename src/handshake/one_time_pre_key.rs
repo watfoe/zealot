@@ -385,15 +385,15 @@ impl OneTimePreKeyStore {
         &mut self,
         count: usize,
         identity_key: &IdentityKey,
-    ) -> HashMap<u32, OneTimePreKeyPublic> {
+    ) -> Vec<OneTimePreKeyPublic> {
         let now = now_unix_secs();
-        let mut keys = HashMap::with_capacity(count);
+        let mut keys = Vec::with_capacity(count);
         for _ in 0..count {
             let id = self.next_unique_id();
             let key = OneTimePreKey::new_at(id, now, true);
             let public = key.public(identity_key);
             self.keys.insert(id, key);
-            keys.insert(id, public);
+            keys.push(public);
         }
         self.evict_excess();
 
@@ -405,16 +405,16 @@ impl OneTimePreKeyStore {
     pub(crate) fn take_unpublished_public_keys(
         &mut self,
         identity_key: &IdentityKey,
-    ) -> HashMap<u32, OneTimePreKeyPublic> {
-        let mut indexed_pks = HashMap::new();
-        for (idx, otpk) in self.keys.iter_mut() {
+    ) -> Vec<OneTimePreKeyPublic> {
+        let mut public_keys = Vec::new();
+        for otpk in self.keys.values_mut() {
             if !otpk.is_published() {
                 otpk.mark_as_published();
-                indexed_pks.insert(*idx, otpk.public(identity_key));
+                public_keys.push(otpk.public(identity_key));
             }
         }
 
-        indexed_pks
+        public_keys
     }
 
     /// Borrows a one-time pre-key by its ID without removing it.
@@ -486,11 +486,11 @@ impl OneTimePreKeyStore {
         min_keys: usize,
         max_age_secs: u64,
         identity_key: &IdentityKey,
-    ) -> HashMap<u32, OneTimePreKeyPublic> {
+    ) -> Vec<OneTimePreKeyPublic> {
         self.expire_stale(now_unix_secs(), max_age_secs);
 
         if server_remaining >= min_keys {
-            return HashMap::new();
+            return Vec::new();
         }
 
         let needed = self.max_keys.saturating_sub(server_remaining);

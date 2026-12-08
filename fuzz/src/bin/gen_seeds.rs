@@ -17,7 +17,7 @@ fn main() {
     let b_bundle = PreKeyBundle::new(
         b_pkb.identity,
         b_pkb.spk,
-        b_pkb.otpks.values().next().cloned(),
+        b_pkb.otpks.into_iter().next(),
     );
 
     let mut a_ses = a_acc
