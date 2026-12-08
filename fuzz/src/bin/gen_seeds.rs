@@ -26,7 +26,7 @@ fn main() {
     let init_msg = a_ses.encrypt(b"seed init").expect("encrypt");
     let outbound_keys = a_ses.handshake_keys().expect("handshake keys").clone();
     let (mut b_ses, _) = b_acc
-        .create_inbound_session(&a_acc.identity_public(), &outbound_keys, &init_msg)
+        .create_inbound_session(a_acc.ik_public(), &outbound_keys, &init_msg)
         .expect("inbound session");
 
     // Exercise both chains, and leave skipped message keys behind, so the seed

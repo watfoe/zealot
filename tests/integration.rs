@@ -27,7 +27,7 @@ mod integration_tests {
         let outbound_keys = a_ses.handshake_keys().unwrap().clone();
 
         let (mut b_ses, plaintext_1) = b_acc
-            .create_inbound_session(&a_acc.identity_public(), &outbound_keys, &ciphertext_1)
+            .create_inbound_session(a_acc.ik_public(), &outbound_keys, &ciphertext_1)
             .unwrap();
         assert_eq!(String::from_utf8(plaintext_1).unwrap(), a_msg_1);
 
@@ -94,17 +94,8 @@ mod integration_tests {
 
         let published = b_acc.prekey_bundle();
         let wire_bundle = PreKeyBundle::try_from_bytes(
-            (
-                published.identity.dh_public.to_bytes(),
-                published.identity.signing_public.to_bytes(),
-                published.identity.binding_signature.to_bytes(),
-            ),
-            (
-                published.spk.id,
-                published.spk.dh_public.to_bytes(),
-                published.spk.kem_public.as_bytes(),
-                published.spk.signature.to_bytes(),
-            ),
+            &published.identity.to_bytes(),
+            &published.spk.to_bytes(),
             None,
         )
         .unwrap();
@@ -113,7 +104,7 @@ mod integration_tests {
         let ct = a_ses.encrypt(b"last-resort hybrid handshake").unwrap();
         let keys = a_ses.handshake_keys().unwrap().clone();
         let (_b_ses, plaintext) = b_acc
-            .create_inbound_session(&a_acc.identity_public(), &keys, &ct)
+            .create_inbound_session(a_acc.ik_public(), &keys, &ct)
             .unwrap();
 
         assert_eq!(plaintext, b"last-resort hybrid handshake");
@@ -139,12 +130,12 @@ mod integration_tests {
 
         let a_b_keys = a_b_out_ses.handshake_keys().unwrap().clone();
         let (mut a_b_in_ses, a_b_plaintext) = b_acc
-            .create_inbound_session(&a_acc.identity_public(), &a_b_keys, &a_b_ciphertext)
+            .create_inbound_session(a_acc.ik_public(), &a_b_keys, &a_b_ciphertext)
             .unwrap();
 
         let a_c_keys = a_c_out_ses.handshake_keys().unwrap().clone();
         let (mut a_c_in_ses, a_c_plaintext) = c_acc
-            .create_inbound_session(&a_acc.identity_public(), &a_c_keys, &a_c_ciphertext)
+            .create_inbound_session(a_acc.ik_public(), &a_c_keys, &a_c_ciphertext)
             .unwrap();
 
         assert_eq!(String::from_utf8(a_b_plaintext).unwrap(), a_b_msg);
@@ -193,7 +184,7 @@ mod integration_tests {
         let init_ct = a_ses.encrypt(b"init").unwrap();
         let outbound_keys = a_ses.handshake_keys().unwrap().clone();
         let (mut b_ses, init_pt) = b_acc
-            .create_inbound_session(&a_acc.identity_public(), &outbound_keys, &init_ct)
+            .create_inbound_session(a_acc.ik_public(), &outbound_keys, &init_ct)
             .unwrap();
         assert_eq!(init_pt, b"init");
 
@@ -220,7 +211,7 @@ mod integration_tests {
         let a_ciphertext_2 = a_new_ses.encrypt(a_msg_2.as_bytes()).unwrap();
         let new_outbound_keys = a_new_ses.handshake_keys().unwrap().clone();
         let (mut b_new_ses, a_plaintext_2) = b_new_acc
-            .create_inbound_session(&a_acc.identity_public(), &new_outbound_keys, &a_ciphertext_2)
+            .create_inbound_session(a_acc.ik_public(), &new_outbound_keys, &a_ciphertext_2)
             .unwrap();
 
         assert_eq!(String::from_utf8(a_plaintext_2).unwrap(), a_msg_2);
@@ -237,14 +228,8 @@ mod integration_tests {
         let a_unser_acc = Account::deserialize(&a_ser_acc).unwrap();
         let b_unser_acc = Account::deserialize(&b_ser_acc).unwrap();
 
-        assert_eq!(
-            a_acc.ik_public().as_bytes(),
-            a_unser_acc.ik_public().as_bytes()
-        );
-        assert_eq!(
-            b_new_acc.ik_public().as_bytes(),
-            b_unser_acc.ik_public().as_bytes()
-        );
+        assert_eq!(a_acc.ik_public(), a_unser_acc.ik_public());
+        assert_eq!(b_new_acc.ik_public(), b_unser_acc.ik_public());
     }
 
     #[test]
@@ -257,7 +242,7 @@ mod integration_tests {
         let init_ct = a_ses.encrypt(b"start").unwrap();
         let outbound_keys = a_ses.handshake_keys().unwrap().clone();
         let (b_ses, init_pt) = b_acc
-            .create_inbound_session(&a_acc.identity_public(), &outbound_keys, &init_ct)
+            .create_inbound_session(a_acc.ik_public(), &outbound_keys, &init_ct)
             .unwrap();
         assert_eq!(init_pt, b"start");
 
@@ -316,7 +301,7 @@ mod integration_tests {
         let init_msg = outbound.encrypt(b"init").unwrap();
         let keys = outbound.handshake_keys().unwrap().clone();
         let (inbound, plaintext) = responder
-            .create_inbound_session(&initiator.identity_public(), &keys, &init_msg)
+            .create_inbound_session(initiator.ik_public(), &keys, &init_msg)
             .unwrap();
         assert_eq!(plaintext, b"init");
         (outbound, inbound)

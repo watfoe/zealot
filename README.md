@@ -61,23 +61,9 @@ let claimed_otpk = bob_bundle
     .expect("Bob published at least one one-time pre-key");
 
 let bob_prekey_bundle = PreKeyBundle::try_from_bytes(
-    (
-        bob_bundle.identity.dh_public.to_bytes(),
-        bob_bundle.identity.signing_public.to_bytes(),
-        bob_bundle.identity.binding_signature.to_bytes(),
-    ),
-    (
-        bob_bundle.spk.id,
-        bob_bundle.spk.dh_public.to_bytes(),
-        bob_bundle.spk.kem_public.as_bytes(),
-        bob_bundle.spk.signature.to_bytes(),
-    ),
-    Some((
-        claimed_otpk.id,
-        claimed_otpk.dh_public.to_bytes(),
-        claimed_otpk.kem_public.as_bytes(),
-        claimed_otpk.signature.to_bytes(),
-    )),
+    &bob_bundle.identity.to_bytes(),
+    &bob_bundle.spk.to_bytes(),
+    Some(&claimed_otpk.to_bytes()),
 )
 .expect("Bob's bundle should be well formed");
 
@@ -95,7 +81,7 @@ let encrypted_message = alice_session
 let outbound_keys = alice_session.handshake_keys().unwrap().clone();
 let (mut bob_session, decrypted_message) = bob
     .create_inbound_session(
-        &alice.identity_public(),
+        alice.ik_public(),
         &outbound_keys,
         &encrypted_message,
     )
@@ -125,7 +111,7 @@ let mut alice_to_bob = alice.create_outbound_session(&bob_keys).unwrap();
 let init_msg = alice_to_bob.encrypt(b"hello").unwrap();
 let outbound_keys = alice_to_bob.handshake_keys().unwrap().clone();
 let (mut bob_from_alice, _) = bob
-    .create_inbound_session(&alice.identity_public(), &outbound_keys, &init_msg)
+    .create_inbound_session(alice.ik_public(), &outbound_keys, &init_msg)
     .unwrap();
 
 // Alice creates her sender key for the group and shares it with each member
@@ -180,7 +166,7 @@ Group messaging follows the sender keys design Signal uses for groups, for which
 
 While this library implements the cryptographic protocols correctly, secure messaging applications should also consider:
 
-- **Key Verification**: Out-of-band verification of identity keys. An account's Ed25519 signing key (`signing_key_public`) cryptographically self-certifies its paired X25519 key (`ik_public`) via `IdentityKeyPublic::binding_signature`, which both sides verify during session setup. A safety number should still pin `Session::peer_signing_key_public` (and optionally `Session::peer_ik_public`) against the expected contact.
+- **Key Verification**: Out-of-band verification of identity keys. An account's `ik_public()` returns an `IdentityKeyPublic` whose Ed25519 `signing_public` cryptographically self-certifies its paired X25519 `dh_public` via `binding_signature`, which both sides verify during session setup. A safety number should still pin `Session::peer_ik_public` against the expected contact.
 - **Last-Resort Replay Deduplication**: When a handshake falls back to the signed pre-key (`otpk_id` is `None`), no one-time key is consumed. Applications must deduplicate incoming handshakes by `Session::session_id` for at least the signed pre-key retention window.
 - **One-Time Pre-Key Replenishment**: Pass the server's remaining unclaimed key count into `Account::replenish_otpks(server_remaining)` so abandoned claims never starve the pool.
 - **Secure Storage**: Protection of private keys and session state.

@@ -13,7 +13,7 @@ fn get_inbound_group_session() -> InboundGroupSession {
     let init_msg = a_ses.encrypt(b"fuzz init").expect("Setup failed");
     let keys = a_ses.handshake_keys().expect("Setup failed").clone();
     let (mut b_ses, _) = b
-        .create_inbound_session(&a.identity_public(), &keys, &init_msg)
+        .create_inbound_session(a.ik_public(), &keys, &init_msg)
         .expect("Setup failed");
 
     let mut group = a
