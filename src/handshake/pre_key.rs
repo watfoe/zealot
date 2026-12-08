@@ -1,7 +1,7 @@
 use crate::types::{ML_KEM_1024_SEED_LEN, MlKem1024Secret, MlKemSharedSecret};
 use crate::{
-    Error, IdentityKey, MlKem1024Ciphertext, MlKem1024PublicKey, X25519PublicKey, X25519Secret,
-    generate_random_bytes, generate_random_seed,
+    Error, IdentityKey, ML_KEM_1024_PUBLIC_KEY_LEN, MlKem1024Ciphertext, MlKem1024PublicKey,
+    X25519PublicKey, X25519Secret, generate_random_bytes, generate_random_seed,
 };
 use ed25519_dalek::ed25519::SignatureBytes;
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -13,6 +13,10 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 /// Serialized byte length of a [`SignedPreKey`]:
 /// 4-byte ID + 32-byte X25519 private key + 64-byte ML-KEM-1024 seed.
 pub(crate) const SIGNED_PRE_KEY_BYTES_LEN: usize = 4 + 32 + ML_KEM_1024_SEED_LEN;
+
+/// Serialized byte length of a [`SignedPreKeyPublic`]:
+/// 4-byte ID + 32-byte X25519 public key + 64-byte Ed25519 signature + 1,568-byte ML-KEM-1024 public key.
+pub const SIGNED_PRE_KEY_PUBLIC_LEN: usize = 4 + 32 + 64 + ML_KEM_1024_PUBLIC_KEY_LEN;
 
 /// Domain tag separating signed pre-key signatures from one-time pre-key
 /// signatures and other Ed25519 signatures made by the same identity key.
@@ -50,20 +54,26 @@ pub struct SignedPreKeyPublic {
 }
 
 impl SignedPreKeyPublic {
-    /// Parses a [`SignedPreKeyPublic`] from raw bytes, validating both the
-    /// X25519 canonical encoding and the ML-KEM-1024 public key encoding.
-    pub fn try_from_bytes(
-        id: u32,
-        dh_public: [u8; 32],
-        kem_public: &[u8],
-        signature: [u8; 64],
-    ) -> Result<Self, Error> {
-        Ok(Self {
-            id,
-            dh_public: X25519PublicKey::try_from_bytes(&dh_public)?,
-            kem_public: MlKem1024PublicKey::try_from_bytes(kem_public)?,
-            signature: Signature::from_bytes(&SignatureBytes::from(signature)),
-        })
+    /// Serializes this public signed pre-key to a 1,668-byte array.
+    ///
+    /// The layout is:
+    /// - `0..4`: ID (big-endian `u32`)
+    /// - `4..36`: X25519 public key (`dh_public`)
+    /// - `36..100`: Ed25519 signature (`signature`)
+    /// - `100..1668`: ML-KEM-1024 public key (`kem_public`)
+    pub fn to_bytes(&self) -> [u8; SIGNED_PRE_KEY_PUBLIC_LEN] {
+        let mut bytes = [0u8; SIGNED_PRE_KEY_PUBLIC_LEN];
+        bytes[0..4].copy_from_slice(&self.id.to_be_bytes());
+        bytes[4..36].copy_from_slice(self.dh_public.as_bytes());
+        bytes[36..100].copy_from_slice(&self.signature.to_bytes());
+        bytes[100..SIGNED_PRE_KEY_PUBLIC_LEN].copy_from_slice(self.kem_public.as_bytes());
+        bytes
+    }
+
+    /// Deserializes a [`SignedPreKeyPublic`] from a byte slice, validating both
+    /// the X25519 canonical encoding and the ML-KEM-1024 public key encoding.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        Self::try_from(bytes)
     }
 
     /// Verifies that `dh_public` is canonical and non-zero, and that this
@@ -74,6 +84,44 @@ impl SignedPreKeyPublic {
         signing_key
             .verify_strict(&digest, &self.signature)
             .map_err(|err| Error::PreKey(err.to_string()))
+    }
+}
+
+impl TryFrom<[u8; SIGNED_PRE_KEY_PUBLIC_LEN]> for SignedPreKeyPublic {
+    type Error = Error;
+
+    /// Deserializes a [`SignedPreKeyPublic`] from a 1,668-byte array, validating
+    /// both the X25519 canonical encoding and the ML-KEM-1024 public key encoding.
+    fn try_from(bytes: [u8; SIGNED_PRE_KEY_PUBLIC_LEN]) -> Result<Self, Self::Error> {
+        let mut id_bytes = [0u8; 4];
+        id_bytes.copy_from_slice(&bytes[0..4]);
+        let id = u32::from_be_bytes(id_bytes);
+
+        let dh_public = X25519PublicKey::try_from(&bytes[4..36])?;
+
+        let mut sig_bytes = [0u8; 64];
+        sig_bytes.copy_from_slice(&bytes[36..100]);
+        let signature = Signature::from_bytes(&SignatureBytes::from(sig_bytes));
+
+        let kem_public = MlKem1024PublicKey::try_from(&bytes[100..SIGNED_PRE_KEY_PUBLIC_LEN])?;
+
+        Ok(Self {
+            id,
+            dh_public,
+            kem_public,
+            signature,
+        })
+    }
+}
+
+impl TryFrom<&[u8]> for SignedPreKeyPublic {
+    type Error = Error;
+
+    fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
+        let array: [u8; SIGNED_PRE_KEY_PUBLIC_LEN] = bytes
+            .try_into()
+            .map_err(|_| Error::Serde("Invalid signed pre-key length".to_string()))?;
+        Self::try_from(array)
     }
 }
 
@@ -424,5 +472,36 @@ mod tests {
                 .verify(&identity_key.signing_key_public())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn test_signed_pre_key_public_to_bytes_and_from_bytes() {
+        let ik = IdentityKey::new();
+        let original = SignedPreKey::new(42).public(&ik);
+
+        let bytes = original.to_bytes();
+        assert_eq!(bytes.len(), SIGNED_PRE_KEY_PUBLIC_LEN);
+        assert_eq!(&bytes[0..4], &original.id.to_be_bytes());
+        assert_eq!(&bytes[4..36], original.dh_public.as_bytes());
+        assert_eq!(&bytes[36..100], &original.signature.to_bytes());
+        assert_eq!(&bytes[100..], original.kem_public.as_bytes());
+
+        let parsed = SignedPreKeyPublic::from_bytes(&bytes).unwrap();
+        assert_eq!(parsed, original);
+        assert_eq!(SignedPreKeyPublic::try_from(bytes).unwrap(), original);
+        assert!(parsed.verify(&ik.signing_key_public()).is_ok());
+
+        // Truncated slice rejected.
+        assert!(SignedPreKeyPublic::from_bytes(&bytes[..100]).is_err());
+
+        // Non-canonical X25519 key rejected.
+        let mut bad_dh = bytes;
+        bad_dh[35] |= 0x80;
+        assert!(SignedPreKeyPublic::try_from(bad_dh).is_err());
+
+        // Invalid ML-KEM encoding rejected.
+        let mut bad_kem = bytes;
+        bad_kem[100..].fill(0xFF);
+        assert!(SignedPreKeyPublic::try_from(bad_kem).is_err());
     }
 }

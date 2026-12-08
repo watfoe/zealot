@@ -18,10 +18,6 @@ fn identity_binding_digest(dh_public: &X25519PublicKey) -> [u8; 64] {
     hasher.finalize().into()
 }
 
-/// Raw wire-level components of a public identity:
-/// `(x25519_public, ed25519_public, binding_signature)`.
-pub type IdentityKeyBytes = ([u8; 32], [u8; 32], [u8; 64]);
-
 /// The public half of an [`IdentityKey`], carrying a self-signature from the
 /// Ed25519 signing key over the static X25519 identity key.
 ///
@@ -39,23 +35,24 @@ pub struct IdentityKeyPublic {
 }
 
 impl IdentityKeyPublic {
-    /// Parses an [`IdentityKeyPublic`] from raw byte arrays, validating the
-    /// X25519 canonical encoding and the Ed25519 verifying key.
-    pub fn try_from_bytes(
-        dh_public: [u8; 32],
-        signing_public: [u8; 32],
-        binding_signature: [u8; 64],
-    ) -> Result<Self, Error> {
-        let dh_public = X25519PublicKey::try_from_bytes(&dh_public)?;
-        let signing_public = VerifyingKey::from_bytes(&signing_public)
-            .map_err(|err| Error::Serde(err.to_string()))?;
-        let binding_signature = Signature::from_bytes(&SignatureBytes::from(binding_signature));
+    /// Serializes this public identity to a 128-byte array.
+    ///
+    /// The layout is:
+    /// - `0..32`: X25519 public key (`dh_public`)
+    /// - `32..64`: Ed25519 verifying key (`signing_public`)
+    /// - `64..128`: Ed25519 binding signature (`binding_signature`)
+    pub fn to_bytes(&self) -> [u8; 128] {
+        let mut bytes = [0u8; 128];
+        bytes[0..32].copy_from_slice(self.dh_public.as_bytes());
+        bytes[32..64].copy_from_slice(self.signing_public.as_bytes());
+        bytes[64..128].copy_from_slice(&self.binding_signature.to_bytes());
+        bytes
+    }
 
-        Ok(Self {
-            dh_public,
-            signing_public,
-            binding_signature,
-        })
+    /// Deserializes a public identity from a 128-byte slice, validating the
+    /// X25519 canonical encoding and the Ed25519 verifying key.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        Self::try_from(bytes)
     }
 
     /// Verifies that `dh_public` is canonical and non-zero, and that
@@ -66,6 +63,42 @@ impl IdentityKeyPublic {
         self.signing_public
             .verify_strict(&digest, &self.binding_signature)
             .map_err(|err| Error::Identity(err.to_string()))
+    }
+}
+
+impl TryFrom<[u8; 128]> for IdentityKeyPublic {
+    type Error = Error;
+
+    /// Deserializes a public identity from a 128-byte array, validating the
+    /// X25519 canonical encoding and the Ed25519 verifying key.
+    fn try_from(bytes: [u8; 128]) -> Result<Self, Self::Error> {
+        let dh_public = X25519PublicKey::try_from(&bytes[0..32])?;
+
+        let mut signing_bytes = [0u8; 32];
+        signing_bytes.copy_from_slice(&bytes[32..64]);
+        let signing_public = VerifyingKey::from_bytes(&signing_bytes)
+            .map_err(|err| Error::Serde(err.to_string()))?;
+
+        let mut sig_bytes = [0u8; 64];
+        sig_bytes.copy_from_slice(&bytes[64..128]);
+        let binding_signature = Signature::from_bytes(&SignatureBytes::from(sig_bytes));
+
+        Ok(Self {
+            dh_public,
+            signing_public,
+            binding_signature,
+        })
+    }
+}
+
+impl TryFrom<&[u8]> for IdentityKeyPublic {
+    type Error = Error;
+
+    fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
+        let array: [u8; 128] = bytes
+            .try_into()
+            .map_err(|_| Error::Serde("Invalid public identity length".to_string()))?;
+        Self::try_from(array)
     }
 }
 
@@ -292,6 +325,37 @@ mod tests {
             binding_signature: mallory.binding_signature(),
         };
         assert!(spoofed_sig.verify().is_err());
+    }
+
+    #[test]
+    fn test_identity_key_public_to_bytes_and_try_from() {
+        let alice = IdentityKey::new();
+        let original = alice.public();
+
+        let bytes: [u8; 128] = original.to_bytes();
+        assert_eq!(&bytes[0..32], original.dh_public.as_bytes());
+        assert_eq!(&bytes[32..64], original.signing_public.as_bytes());
+        assert_eq!(&bytes[64..128], &original.binding_signature.to_bytes());
+
+        let parsed = IdentityKeyPublic::try_from(bytes).unwrap();
+        assert_eq!(parsed, original);
+        assert!(parsed.verify().is_ok());
+
+        let parsed_slice = IdentityKeyPublic::try_from(bytes.as_slice()).unwrap();
+        assert_eq!(parsed_slice, original);
+
+        // Wrong slice length rejected.
+        assert!(IdentityKeyPublic::try_from(&bytes[..127]).is_err());
+
+        // Non-canonical X25519 key (top bit set) rejected.
+        let mut non_canonical = bytes;
+        non_canonical[31] |= 0x80;
+        assert!(IdentityKeyPublic::try_from(non_canonical).is_err());
+
+        // All-zero X25519 key rejected.
+        let mut all_zero_dh = bytes;
+        all_zero_dh[0..32].fill(0);
+        assert!(IdentityKeyPublic::try_from(all_zero_dh).is_err());
     }
 
     #[test]

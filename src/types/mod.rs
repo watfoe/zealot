@@ -19,17 +19,6 @@ pub(crate) const ML_KEM_1024_SEED_LEN: usize = libcrux_ml_kem::KEY_GENERATION_SE
 pub struct X25519PublicKey(PublicKey);
 
 impl X25519PublicKey {
-    /// Parses an X25519 public key from a byte slice, rejecting wrong lengths,
-    /// non-canonical field encodings (`u >= 2^255 - 19`), and all-zero keys.
-    pub fn try_from_bytes(bytes: &[u8]) -> Result<Self, Error> {
-        let array: [u8; 32] = bytes
-            .try_into()
-            .map_err(|_| Error::Crypto("Invalid X25519 public key length".to_string()))?;
-        let key = Self::from(array);
-        key.validate()?;
-        Ok(key)
-    }
-
     /// Returns `true` if this key's little-endian u-coordinate is strictly less
     /// than the Curve25519 prime `p = 2^255 - 19` (in particular, bit 255 is 0).
     #[inline]
@@ -38,9 +27,11 @@ impl X25519PublicKey {
         if bytes[31] > 0x7F {
             return false;
         }
+
         if bytes[31] == 0x7F && bytes[1..31].iter().all(|&b| b == 0xFF) && bytes[0] >= 0xED {
             return false;
         }
+
         true
     }
 
@@ -50,11 +41,13 @@ impl X25519PublicKey {
         if !self.is_canonical() {
             return Err(Error::Crypto("Non-canonical X25519 public key".to_string()));
         }
+
         if self.as_bytes().iter().all(|&b| b == 0) {
             return Err(Error::Crypto(
                 "Invalid all-zero X25519 public key".to_string(),
             ));
         }
+
         Ok(())
     }
 
@@ -74,6 +67,22 @@ impl X25519PublicKey {
 impl From<[u8; 32]> for X25519PublicKey {
     fn from(bytes: [u8; 32]) -> Self {
         Self(PublicKey::from(bytes))
+    }
+}
+
+impl TryFrom<&[u8]> for X25519PublicKey {
+    type Error = Error;
+
+    /// Parses an X25519 public key from a byte slice, rejecting wrong lengths,
+    /// non-canonical field encodings (`u >= 2^255 - 19`), and all-zero keys.
+    fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
+        let array: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| Error::Crypto("Invalid X25519 public key length".to_string()))?;
+        let key = Self::from(array);
+        key.validate()?;
+
+        Ok(key)
     }
 }
 
@@ -111,7 +120,7 @@ impl X25519Secret {
                 "Non-contributory Diffie-Hellman output".to_string(),
             ));
         }
-        
+
         Ok(shared)
     }
 
@@ -174,14 +183,6 @@ impl ZeroizeOnDrop for X25519Secret {}
 pub struct MlKem1024PublicKey(Box<mlkem1024::MlKem1024PublicKey>);
 
 impl MlKem1024PublicKey {
-    /// Parses and validates an ML-KEM-1024 public key from raw bytes.
-    pub fn try_from_bytes(bytes: &[u8]) -> Result<Self, Error> {
-        let array: [u8; ML_KEM_1024_PUBLIC_KEY_LEN] = bytes
-            .try_into()
-            .map_err(|_| Error::Crypto("Invalid ML-KEM-1024 public key length".to_string()))?;
-        Self::try_from(array)
-    }
-
     /// Returns the public key as a byte array reference.
     #[inline]
     pub fn as_bytes(&self) -> &[u8; ML_KEM_1024_PUBLIC_KEY_LEN] {
@@ -230,8 +231,12 @@ impl TryFrom<[u8; ML_KEM_1024_PUBLIC_KEY_LEN]> for MlKem1024PublicKey {
 impl TryFrom<&[u8]> for MlKem1024PublicKey {
     type Error = Error;
 
+    /// Parses and validates an ML-KEM-1024 public key from raw bytes.
     fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
-        Self::try_from_bytes(bytes)
+        let array: [u8; ML_KEM_1024_PUBLIC_KEY_LEN] = bytes
+            .try_into()
+            .map_err(|_| Error::Crypto("Invalid ML-KEM-1024 public key length".to_string()))?;
+        Self::try_from(array)
     }
 }
 
@@ -256,14 +261,6 @@ impl fmt::Debug for MlKem1024PublicKey {
 pub struct MlKem1024Ciphertext(Box<mlkem1024::MlKem1024Ciphertext>);
 
 impl MlKem1024Ciphertext {
-    /// Parses an ML-KEM-1024 ciphertext from raw bytes.
-    pub fn try_from_bytes(bytes: &[u8]) -> Result<Self, Error> {
-        let array: [u8; ML_KEM_1024_CIPHERTEXT_LEN] = bytes
-            .try_into()
-            .map_err(|_| Error::Crypto("Invalid ML-KEM-1024 ciphertext length".to_string()))?;
-        Ok(Self::from(array))
-    }
-
     /// Returns the ciphertext as a byte array reference.
     #[inline]
     pub fn as_bytes(&self) -> &[u8; ML_KEM_1024_CIPHERTEXT_LEN] {
@@ -286,8 +283,12 @@ impl From<[u8; ML_KEM_1024_CIPHERTEXT_LEN]> for MlKem1024Ciphertext {
 impl TryFrom<&[u8]> for MlKem1024Ciphertext {
     type Error = Error;
 
+    /// Parses an ML-KEM-1024 ciphertext from raw bytes.
     fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
-        Self::try_from_bytes(bytes)
+        let array: [u8; ML_KEM_1024_CIPHERTEXT_LEN] = bytes
+            .try_into()
+            .map_err(|_| Error::Crypto("Invalid ML-KEM-1024 ciphertext length".to_string()))?;
+        Ok(Self::from(array))
     }
 }
 
@@ -454,7 +455,7 @@ mod tests {
     fn test_ml_kem_1024_round_trip() {
         let secret = MlKem1024Secret::from([42u8; ML_KEM_1024_SEED_LEN]);
         let public = secret.public_key();
-        let reparsed = MlKem1024PublicKey::try_from_bytes(public.as_bytes()).unwrap();
+        let reparsed = MlKem1024PublicKey::try_from(public.as_bytes().as_slice()).unwrap();
         assert_eq!(public, reparsed);
 
         let mut rand = [9u8; 32];
@@ -472,8 +473,8 @@ mod tests {
         assert!(MlKem1024PublicKey::try_from(invalid).is_err());
 
         // Wrong lengths are rejected.
-        assert!(MlKem1024PublicKey::try_from_bytes(&[0u8; 32]).is_err());
-        assert!(MlKem1024Ciphertext::try_from_bytes(&[0u8; 32]).is_err());
+        assert!(MlKem1024PublicKey::try_from([0u8; 32].as_slice()).is_err());
+        assert!(MlKem1024Ciphertext::try_from([0u8; 32].as_slice()).is_err());
     }
 
     #[test]
@@ -515,7 +516,7 @@ mod tests {
         p[0] = 0xED;
         p[31] = 0x7F;
         assert!(!X25519PublicKey::from(p).is_canonical());
-        assert!(X25519PublicKey::try_from_bytes(&p).is_err());
+        assert!(X25519PublicKey::try_from(p.as_slice()).is_err());
 
         let mut p_plus_1 = p;
         p_plus_1[0] = 0xEE;

@@ -7,7 +7,6 @@ pub use pre_key::*;
 
 use crate::types::MlKemSharedSecret;
 use crate::{Error, MlKem1024Ciphertext, X25519PublicKey, X25519Secret};
-use ed25519_dalek::VerifyingKey;
 use hkdf::Hkdf;
 use sha2::Sha512;
 use x25519_dalek::SharedSecret;
@@ -57,10 +56,6 @@ impl HandshakeInitializationResult {
     }
 }
 
-/// Raw wire-level components of a public pre-key:
-/// `(id, x25519_public, ml_kem_1024_public, ed25519_signature)`.
-pub type PreKeyBytes<'a> = (u32, [u8; 32], &'a [u8], [u8; 64]);
-
 /// A peer's public pre-key bundle used to initiate an asynchronous session.
 ///
 /// Contains all the public key material needed to run the hybrid PQXDH
@@ -70,7 +65,7 @@ pub type PreKeyBytes<'a> = (u32, [u8; 32], &'a [u8], [u8; 64]);
 /// - Optional one-time pre-key (X25519 + one-time ML-KEM-1024, signed by the identity key)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreKeyBundle {
-    pub(crate) identity: IdentityKeyPublic,
+    pub(crate) ik_public: IdentityKeyPublic,
     pub(crate) spk: SignedPreKeyPublic,
     pub(crate) otpk: Option<OneTimePreKeyPublic>,
 }
@@ -83,28 +78,23 @@ impl PreKeyBundle {
         otpk: Option<OneTimePreKeyPublic>,
     ) -> Self {
         Self {
-            identity,
+            ik_public: identity,
             spk,
             otpk,
         }
     }
 
-    /// Creates a pre-key bundle from raw byte arrays and slices, validating
-    /// canonical X25519 keys, the Ed25519 verifying key, and ML-KEM-1024 public
-    /// key encodings.
-    pub fn try_from_bytes(
-        identity: IdentityKeyBytes,
-        spk: PreKeyBytes<'_>,
-        otpk: Option<PreKeyBytes<'_>>,
-    ) -> Result<Self, Error> {
-        let identity = IdentityKeyPublic::try_from_bytes(identity.0, identity.1, identity.2)?;
-        let spk = SignedPreKeyPublic::try_from_bytes(spk.0, spk.1, spk.2, spk.3)?;
-        let otpk = otpk
-            .map(|(id, dh, kem, sig)| OneTimePreKeyPublic::try_from_bytes(id, dh, kem, sig))
-            .transpose()?;
+    /// Creates a pre-key bundle from serialized public key byte slices produced
+    /// by [`IdentityKeyPublic::to_bytes`], [`SignedPreKeyPublic::to_bytes`], and
+    /// [`OneTimePreKeyPublic::to_bytes`], validating canonical X25519, Ed25519,
+    /// and ML-KEM-1024 encodings.
+    pub fn try_from_bytes(identity: &[u8], spk: &[u8], otpk: Option<&[u8]>) -> Result<Self, Error> {
+        let identity = IdentityKeyPublic::try_from(identity)?;
+        let spk = SignedPreKeyPublic::try_from(spk)?;
+        let otpk = otpk.map(OneTimePreKeyPublic::try_from).transpose()?;
 
         Ok(Self {
-            identity,
+            ik_public: identity,
             spk,
             otpk,
         })
@@ -117,36 +107,26 @@ impl PreKeyBundle {
     /// 2. The signed pre-key signature (and canonical X25519 encoding)
     /// 3. If present, the one-time pre-key signature (and canonical X25519 encoding)
     pub fn verify(&self) -> Result<(), Error> {
-        self.identity.verify()?;
-        self.spk.verify(&self.identity.signing_public)?;
+        self.ik_public.verify()?;
+        self.spk.verify(&self.ik_public.signing_public)?;
+
         if let Some(ref otpk) = self.otpk {
-            otpk.verify(&self.identity.signing_public)?;
+            otpk.verify(&self.ik_public.signing_public)?;
         }
+
         Ok(())
     }
 
     /// Returns the self-certified public identity from this bundle.
     #[inline]
-    pub fn identity(&self) -> IdentityKeyPublic {
-        self.identity
+    pub fn ik_public(&self) -> IdentityKeyPublic {
+        self.ik_public
     }
 
     /// Returns the public signed pre-key from this bundle.
     #[inline]
     pub fn spk(&self) -> &SignedPreKeyPublic {
         &self.spk
-    }
-
-    /// Returns the public identity key for DH operations.
-    #[inline]
-    pub fn ik_public(&self) -> X25519PublicKey {
-        self.identity.dh_public
-    }
-
-    /// Returns the public verification key for the identity.
-    #[inline]
-    pub fn signing_key_public(&self) -> VerifyingKey {
-        self.identity.signing_public
     }
 
     /// Returns the optional one-time pre-key from this bundle.
@@ -213,7 +193,7 @@ impl Handshake {
         // DH1 = DH(IKa, SPKb)
         let dh1 = a_ik.dh_checked(&b_bundle.spk().dh_public)?;
         // DH2 = DH(EKa, IKb)
-        let dh2 = a_ephemeral.dh_checked(&b_bundle.ik_public())?;
+        let dh2 = a_ephemeral.dh_checked(&b_bundle.ik_public().dh_public)?;
         // DH3 = DH(EKa, SPKb)
         let dh3 = a_ephemeral.dh_checked(&b_bundle.spk().dh_public)?;
 
