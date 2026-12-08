@@ -1,5 +1,6 @@
-use crate::{DoubleRatchet, Error, MlKem1024Ciphertext, RatchetMessage, X25519PublicKey};
-use ed25519_dalek::VerifyingKey;
+use crate::{
+    DoubleRatchet, Error, IdentityKeyPublic, MlKem1024Ciphertext, RatchetMessage, X25519PublicKey,
+};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Initial handshake key material produced by Alice when establishing an
@@ -36,10 +37,8 @@ pub struct OutboundSessionKeys {
 pub struct Session {
     /// A probabilistically globally unique identifier for this session.
     pub(crate) session_id: String,
-    /// Peer's public X25519 identity key used to establish this session.
-    pub(crate) peer_ik_public: X25519PublicKey,
-    /// Peer's public Ed25519 identity key this session is bound to.
-    pub(crate) peer_signing_key_public: VerifyingKey,
+    /// Peer's self-certified public identity used to establish this session.
+    pub(crate) peer_ik_public: IdentityKeyPublic,
     pub(crate) ratchet: DoubleRatchet,
     /// Handshake material used to establish this outbound session by Alice.
     pub(crate) handshake_keys: Option<OutboundSessionKeys>,
@@ -49,15 +48,13 @@ impl Session {
     /// Creates a new session with the given parameters.
     pub(crate) fn new(
         session_id: String,
-        peer_ik_public: X25519PublicKey,
-        peer_signing_key_public: VerifyingKey,
+        peer_ik_public: IdentityKeyPublic,
         ratchet: DoubleRatchet,
         handshake_keys: Option<OutboundSessionKeys>,
     ) -> Self {
         Self {
             session_id,
             peer_ik_public,
-            peer_signing_key_public,
             ratchet,
             handshake_keys,
         }
@@ -84,27 +81,10 @@ impl Session {
         self.session_id.clone()
     }
 
-    /// Returns the peer's public X25519 identity key used to establish this
+    /// Returns the peer's self-certified public identity used to establish this
     /// session.
-    ///
-    /// This is only half of the peer's identity; see
-    /// [`Self::peer_signing_key_public`].
-    pub fn peer_ik_public(&self) -> X25519PublicKey {
+    pub fn peer_ik_public(&self) -> IdentityKeyPublic {
         self.peer_ik_public
-    }
-
-    /// Returns the peer's public Ed25519 identity key this session is bound
-    /// to.
-    ///
-    /// For an outbound session this is the key that signed the pre-keys the
-    /// session was built from, taken from the bundle as it was received. For
-    /// an inbound session it is the key the initiator was said to hold. Either
-    /// way the session only works if the peer bound the same keys, but that
-    /// alone does not tell you the keys belong to the person you meant to
-    /// reach: check this key and [`Self::peer_ik_public`] together against
-    /// the identity you expect.
-    pub fn peer_signing_key_public(&self) -> VerifyingKey {
-        self.peer_signing_key_public
     }
 
     /// Returns the initial handshake key material produced when creating this

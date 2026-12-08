@@ -30,7 +30,7 @@ mod message;
 
 use crate::ratchet::{Chain, MessageKey};
 use crate::{
-    Account, DoubleRatchet, Error, RatchetMessage, Session, X25519PublicKey,
+    Account, DoubleRatchet, Error, IdentityKeyPublic, RatchetMessage, Session,
     try_generate_random_seed,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -67,19 +67,15 @@ const ROTATION_AGE_LIMIT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// pairwise session the key arrived on. A sender key that one member passes on
 /// as their own therefore yields a session under which the real sender's
 /// messages do not verify.
-fn derive_group_ad(
-    group_id: &[u8],
-    sender_ik_public: &X25519PublicKey,
-    sender_signing_key_public: &VerifyingKey,
-) -> [u8; 32] {
+fn derive_group_ad(group_id: &[u8], sender_ik_public: &IdentityKeyPublic) -> [u8; 32] {
     let mut hasher = Sha256::new();
 
     hasher.update(b"Zealot-Group-AD");
     // Length-prefixed, as it is the only variable-length input.
     hasher.update((group_id.len() as u64).to_be_bytes());
     hasher.update(group_id);
-    hasher.update(sender_ik_public.as_bytes());
-    hasher.update(sender_signing_key_public.as_bytes());
+    hasher.update(sender_ik_public.dh_public.as_bytes());
+    hasher.update(sender_ik_public.signing_public.as_bytes());
 
     hasher.finalize().into()
 }
@@ -98,9 +94,10 @@ fn signed_digest(associated_data: &[u8], ciphertext: &[u8]) -> [u8; 64] {
 
 /// The identity a pairwise session is bound to, as one comparable value.
 fn peer_identity(session: &Session) -> [u8; 64] {
+    let peer_ik = session.peer_ik_public();
     let mut identity = [0u8; 64];
-    identity[..32].copy_from_slice(session.peer_ik_public().as_bytes());
-    identity[32..].copy_from_slice(session.peer_signing_key_public().as_bytes());
+    identity[..32].copy_from_slice(peer_ik.dh_public.as_bytes());
+    identity[32..].copy_from_slice(peer_ik.signing_public.as_bytes());
 
     identity
 }
@@ -168,7 +165,7 @@ impl Account {
             group_id: group_id.to_vec(),
             signing_key,
             chain,
-            ad: derive_group_ad(group_id, &self.ik_public(), &self.signing_key_public()),
+            ad: derive_group_ad(group_id, &self.ik_public()),
             created_at: SystemTime::now(),
             shared_with: BTreeSet::new(),
         })
@@ -338,8 +335,7 @@ pub struct InboundGroupSession {
     /// The sender's per-session verification key. Its bytes are the session id.
     pub(crate) verifying_key: VerifyingKey,
     pub(crate) group_id: Vec<u8>,
-    pub(crate) sender_ik_public: X25519PublicKey,
-    pub(crate) sender_signing_key_public: VerifyingKey,
+    pub(crate) sender_ik_public: IdentityKeyPublic,
     /// Positioned at the next message expected.
     pub(crate) chain: Chain,
     /// Keys for messages that were skipped over and may still arrive.
@@ -384,16 +380,13 @@ impl Session {
         let mut chain = Chain::new(distribution.chain_key.clone());
         chain.set_index(distribution.iteration);
 
+        let sender_ik_public = self.peer_ik_public();
+
         Ok(InboundGroupSession {
             verifying_key,
-            ad: derive_group_ad(
-                &distribution.group_id,
-                &self.peer_ik_public(),
-                &self.peer_signing_key_public(),
-            ),
+            ad: derive_group_ad(&distribution.group_id, &sender_ik_public),
             group_id: distribution.group_id.clone(),
-            sender_ik_public: self.peer_ik_public(),
-            sender_signing_key_public: self.peer_signing_key_public(),
+            sender_ik_public,
             chain,
             skipped: BTreeMap::new(),
         })
@@ -412,14 +405,9 @@ impl InboundGroupSession {
         &self.group_id
     }
 
-    /// The X25519 identity key of the member this key came from.
-    pub fn sender_ik_public(&self) -> X25519PublicKey {
+    /// The self-certified public identity of the member this key came from.
+    pub fn sender_ik_public(&self) -> IdentityKeyPublic {
         self.sender_ik_public
-    }
-
-    /// The Ed25519 identity key of the member this key came from.
-    pub fn sender_signing_key_public(&self) -> VerifyingKey {
-        self.sender_signing_key_public
     }
 
     /// Decrypts a message from the sender this session belongs to.
@@ -554,7 +542,7 @@ mod tests {
         let init_msg = outbound.encrypt(b"init").unwrap();
         let outbound_keys = outbound.handshake_keys().unwrap().clone();
         let (inbound, plaintext) = responder
-            .create_inbound_session(&initiator.identity_public(), &outbound_keys, &init_msg)
+            .create_inbound_session(initiator.ik_public(), &outbound_keys, &init_msg)
             .unwrap();
         assert_eq!(plaintext, b"init");
 
@@ -594,10 +582,6 @@ mod tests {
             assert_eq!(inbound.session_id(), group.session_id());
             assert_eq!(inbound.group_id(), b"book club");
             assert_eq!(inbound.sender_ik_public(), alice.ik_public());
-            assert_eq!(
-                inbound.sender_signing_key_public(),
-                alice.signing_key_public()
-            );
         }
 
         for text in ["first", "second", "third"] {
@@ -818,11 +802,7 @@ mod tests {
             .unwrap();
 
         // Bob's copy of the key, were it filed under another group.
-        inbound.ad = derive_group_ad(
-            b"group two",
-            &alice.ik_public(),
-            &alice.signing_key_public(),
-        );
+        inbound.ad = derive_group_ad(b"group two", &alice.ik_public());
 
         let message = group.encrypt(b"hello").unwrap();
         assert_eq!(

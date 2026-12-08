@@ -2,9 +2,9 @@ use crate::handshake::{ONE_TIME_PRE_KEY_BYTES_LEN, SIGNED_PRE_KEY_BYTES_LEN};
 use crate::ratchet::{Chain, MessageKey, RatchetState, SkippedKeys};
 use crate::types::X25519Secret;
 use crate::{
-    Account, AccountConfig, DoubleRatchet, Error, IdentityKey, InboundGroupSession,
-    ML_KEM_1024_CIPHERTEXT_LEN, MlKem1024Ciphertext, OneTimePreKey, OutboundGroupSession,
-    OutboundSessionKeys, Session, SignedPreKey, X25519PublicKey,
+    Account, AccountConfig, DoubleRatchet, Error, IdentityKey, IdentityKeyPublic,
+    InboundGroupSession, ML_KEM_1024_CIPHERTEXT_LEN, MlKem1024Ciphertext, OneTimePreKey,
+    OutboundGroupSession, OutboundSessionKeys, Session, SignedPreKey, X25519PublicKey,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use prost::Message;
@@ -137,8 +137,7 @@ fn deserialize_account_proto(account_proto: &mut AccountProto) -> Result<Account
     let spk_store = if let Some(store) = account_proto.spk_store.as_mut() {
         let mut keys = HashMap::with_capacity(store.keys.len());
         for (&id, key_bytes) in store.keys.iter_mut() {
-            let spk_bytes =
-                stored_bytes::<SIGNED_PRE_KEY_BYTES_LEN>(key_bytes, "signed pre-key")?;
+            let spk_bytes = stored_bytes::<SIGNED_PRE_KEY_BYTES_LEN>(key_bytes, "signed pre-key")?;
             key_bytes.zeroize();
             keys.insert(id, SignedPreKey::from(spk_bytes));
         }
@@ -198,7 +197,6 @@ impl Session {
             peer_ik_public: self.peer_ik_public.to_bytes().to_vec(),
             ratchet: Some(serialize_ratchet(&self.ratchet)),
             handshake_keys: self.handshake_keys.as_ref().map(|keys| keys.serialize()),
-            peer_signing_key_public: self.peer_signing_key_public.to_bytes().to_vec(),
         };
 
         let mut buf = Vec::new();
@@ -220,12 +218,8 @@ impl Session {
             )));
         }
 
-        let peer_ik_public = X25519PublicKey::from(stored_bytes::<32>(
-            &session_proto.peer_ik_public,
-            "public peer identity key",
-        )?);
-        let peer_signing_key_public =
-            stored_verifying_key(&session_proto.peer_signing_key_public, "peer signing key")?;
+        let peer_ik_public =
+            stored_identity_key_public(&session_proto.peer_ik_public, "peer identity key")?;
 
         let ratchet = if let Some(ratchet_proto) = session_proto.ratchet {
             deserialize_ratchet(ratchet_proto)?
@@ -241,7 +235,6 @@ impl Session {
         Ok(Session {
             session_id: session_proto.session_id,
             peer_ik_public,
-            peer_signing_key_public,
             ratchet,
             handshake_keys,
         })
@@ -508,6 +501,15 @@ fn stored_verifying_key(bytes: &[u8], what: &str) -> Result<VerifyingKey, Error>
         .map_err(|_| Error::Serde(format!("Invalid {what}")))
 }
 
+fn stored_identity_key_public(bytes: &[u8], what: &str) -> Result<IdentityKeyPublic, Error> {
+    let identity = IdentityKeyPublic::try_from(bytes)
+        .map_err(|err| Error::Serde(format!("Invalid {what}: {err}")))?;
+    identity
+        .verify()
+        .map_err(|err| Error::Serde(format!("Invalid {what}: {err}")))?;
+    Ok(identity)
+}
+
 fn stored_chain(proto: Option<ChainProto>) -> Result<Chain, Error> {
     let mut proto = proto.ok_or_else(|| Error::Serde("Missing chain".to_string()))?;
     let chain_key = stored_bytes::<32>(&proto.chain_key, "chain key").map(Box::new);
@@ -609,7 +611,6 @@ impl InboundGroupSession {
                 index: self.chain.index,
             }),
             sender_ik_public: self.sender_ik_public.to_bytes().to_vec(),
-            sender_signing_key_public: self.sender_signing_key_public.to_bytes().to_vec(),
             skipped_keys: self
                 .skipped
                 .iter()
@@ -643,13 +644,9 @@ impl InboundGroupSession {
         let mut session = InboundGroupSession {
             verifying_key: stored_verifying_key(&proto.verifying_key, "group session key")?,
             group_id: std::mem::take(&mut proto.group_id),
-            sender_ik_public: X25519PublicKey::from(stored_bytes::<32>(
+            sender_ik_public: stored_identity_key_public(
                 &proto.sender_ik_public,
                 "sender identity key",
-            )?),
-            sender_signing_key_public: stored_verifying_key(
-                &proto.sender_signing_key_public,
-                "sender signing key",
             )?,
             chain: stored_chain(proto.chain.take())?,
             skipped: BTreeMap::new(),
@@ -692,7 +689,7 @@ mod tests {
         let outbound_keys = a_ses.handshake_keys().unwrap().clone();
 
         let (b_ses, plaintext) = b_acc
-            .create_inbound_session(&a_acc.identity_public(), &outbound_keys, &first_msg)
+            .create_inbound_session(a_acc.ik_public(), &outbound_keys, &first_msg)
             .unwrap();
         assert_eq!(plaintext, b"init");
 
@@ -717,7 +714,7 @@ mod tests {
         let ser = account.serialize().unwrap();
         let mut deser = Account::deserialize(&ser).unwrap();
 
-        assert_eq!(account.ik_public().as_bytes(), deser.ik_public().as_bytes());
+        assert_eq!(account.ik_public(), deser.ik_public());
         assert_eq!(account.config().protocol_info, deser.config().protocol_info);
         assert_eq!(account.config().otpk_lifetime, deser.config().otpk_lifetime);
         assert_eq!(account.otpk_store.count(), deser.otpk_store.count());
@@ -1059,19 +1056,22 @@ mod tests {
         for session in [&a_ses, &b_ses] {
             let restored = Session::deserialize(&session.serialize().unwrap()).unwrap();
             assert_eq!(restored.peer_ik_public(), session.peer_ik_public());
-            assert_eq!(
-                restored.peer_signing_key_public(),
-                session.peer_signing_key_public()
-            );
         }
     }
 
     #[test]
-    fn test_deserialize_rejects_malformed_peer_signing_key() {
+    fn test_deserialize_rejects_malformed_peer_identity() {
         let (a_ses, _) = create_a_b_sessions();
-        let mut proto = SessionProto::decode(a_ses.serialize().unwrap().as_slice()).unwrap();
-        for bytes in [Vec::new(), vec![0u8; 31]] {
-            proto.peer_signing_key_public = bytes;
+        let valid_bytes = a_ses.serialize().unwrap();
+        let mut tampered_sig = SessionProto::decode(valid_bytes.as_slice()).unwrap();
+        tampered_sig.peer_ik_public[64] ^= 0xFF;
+
+        let mut bad_cases = vec![Vec::new(), vec![0u8; 32], vec![0u8; 127]];
+        bad_cases.push(tampered_sig.peer_ik_public);
+
+        for bytes in bad_cases {
+            let mut proto = SessionProto::decode(valid_bytes.as_slice()).unwrap();
+            proto.peer_ik_public = bytes;
             let mut tampered = Vec::new();
             proto.encode(&mut tampered).unwrap();
 

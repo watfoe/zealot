@@ -6,10 +6,9 @@ pub use session::*;
 use crate::{
     DoubleRatchet, Error, Handshake, IdentityKey, IdentityKeyPublic, OneTimePreKeyPublic,
     OneTimePreKeyStore, PreKeyBundle, RatchetMessage, SignedPreKey, SignedPreKeyPublic,
-    SignedPreKeyStore, X25519PublicKey,
+    SignedPreKeyStore,
 };
 use base64::Engine;
-use ed25519_dalek::VerifyingKey;
 use sha2::{Digest, Sha256, Sha512};
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -97,74 +96,50 @@ impl Account {
     /// Returns the self-certified public identity for this account, binding
     /// its Ed25519 signing key to its X25519 Diffie-Hellman key.
     #[inline]
-    pub fn identity_public(&self) -> IdentityKeyPublic {
+    pub fn ik_public(&self) -> IdentityKeyPublic {
         self.ik.public()
-    }
-
-    /// Returns the X25519 public key component of this account's identity key.
-    #[inline]
-    pub fn ik_public(&self) -> X25519PublicKey {
-        self.ik.dh_key_public()
-    }
-
-    /// Returns the Ed25519 public key component of this account's identity key.
-    #[inline]
-    pub fn signing_key_public(&self) -> VerifyingKey {
-        self.ik.signing_key_public()
     }
 
     /// Initiates a new session with another user.
     ///
     /// Implements the initiator's (Alice's) side of the hybrid PQXDH handshake
-    /// using the responder's pre-key bundle.
+    /// using the responder's (Bob) pre-key bundle.
     ///
     /// # Identity binding
     ///
     /// The bundle's identity binding signature is verified to confirm that the
     /// responder's Ed25519 key vouches for their X25519 key and signed pre-keys.
     /// Out-of-band verification (such as a safety number) must still compare
-    /// [`Session::peer_signing_key_public`] (and [`Session::peer_ik_public`])
-    /// against the expected peer before trusting the session.
-    pub fn create_outbound_session(&self, peer_bundle: &PreKeyBundle) -> Result<Session, Error> {
-        let handshake_result = Handshake::new(&self.config.protocol_info)
-            .initiate_for_alice(&self.ik, peer_bundle)?;
+    /// [`Session::peer_ik_public`] against the expected peer before trusting
+    /// the session.
+    pub fn create_outbound_session(&self, bob_pkb: &PreKeyBundle) -> Result<Session, Error> {
+        let handshake_result =
+            Handshake::new(&self.config.protocol_info).initiate_for_alice(&self.ik, bob_pkb)?;
 
         let (shared_secret, ephemeral_key_public, kem_ciphertext) = handshake_result.into_parts();
 
         let outbound_keys = OutboundSessionKeys {
-            spk_id: peer_bundle.spk().id,
+            spk_id: bob_pkb.spk().id,
             ephemeral_key_public,
-            otpk_id: peer_bundle.otpk().map(|otpk| otpk.id),
+            otpk_id: bob_pkb.otpk().map(|otpk| otpk.id),
             kem_ciphertext,
         };
 
-        let session_id = Self::derive_session_id(
-            &self.ik_public(),
-            &self.signing_key_public(),
-            &peer_bundle.ik_public(),
-            &peer_bundle.signing_key_public(),
-            &outbound_keys,
-        );
+        let session_id =
+            Self::derive_session_id(&self.ik.public(), &bob_pkb.ik_public(), &outbound_keys);
 
-        let ad = Self::derive_session_ad(
-            &self.ik_public(),
-            &self.signing_key_public(),
-            &peer_bundle.ik_public(),
-            &peer_bundle.signing_key_public(),
-            &outbound_keys,
-        );
+        let ad = Self::derive_session_ad(&self.ik.public(), &bob_pkb.ik_public(), &outbound_keys);
 
         let ratchet = DoubleRatchet::initialize_for_alice(
             shared_secret,
-            &peer_bundle.spk().dh_public,
+            &bob_pkb.spk().dh_public,
             self.config.max_skipped_messages,
             ad,
         )?;
 
         let session = Session::new(
             session_id,
-            peer_bundle.ik_public(),
-            peer_bundle.signing_key_public(),
+            bob_pkb.ik_public(),
             ratchet,
             Some(outbound_keys),
         );
@@ -178,11 +153,11 @@ impl Account {
     ///
     /// # Authentication and pre-key protection
     ///
-    /// 1. Verifies `alice_identity` so the initiator cannot pair their own
+    /// 1. Verifies `alice_ik_public` so the initiator cannot pair their own
     ///    X25519 key with another user's Ed25519 signing key.
     /// 2. Validates canonical X25519 keys and rejects low-order points.
-    /// 3. Binds the full handshake transcript (`outbound_keys`) and all four
-    ///    identity keys into the session associated data.
+    /// 3. Binds the full handshake transcript (`outbound_session_keys`) and all
+    ///    four identity keys into the session associated data.
     /// 4. Decrypts `initial_message` **before** consuming any one-time pre-key.
     ///
     /// If any check or decryption fails, the account is left completely
@@ -191,43 +166,43 @@ impl Account {
     ///
     /// # Replay deduplication
     ///
-    /// When `outbound_keys.otpk_id` is `Some`, consuming the one-time pre-key
-    /// after decryption prevents replays of the handshake. When `otpk_id` is
-    /// `None` (last-resort signed pre-key fallback), no one-time key is
-    /// consumed; applications **must** deduplicate incoming handshakes by
-    /// [`Session::session_id`] (retained for at least the signed pre-key
+    /// When `outbound_session_keys.otpk_id` is `Some`, consuming the one-time
+    /// pre-key after decryption prevents replays of the handshake. When
+    /// `otpk_id` is `None` (last-resort signed pre-key fallback), no one-time
+    /// key is consumed; applications **must** deduplicate incoming handshakes
+    /// by [`Session::session_id`] (retained for at least the signed pre-key
     /// retention window) to reject verbatim replays. Canonical X25519 checks
     /// and transcript-bound associated data prevent malleable replays under an
     /// altered `session_id`.
     ///
     /// # Persistence contract
     ///
-    /// When `outbound_keys.otpk_id` is `Some`, the returned [`Session`] and
-    /// mutated [`Account`] **must be persisted together atomically** in a
+    /// When `outbound_session_keys.otpk_id` is `Some`, the returned [`Session`]
+    /// and mutated [`Account`] **must be persisted together atomically** in a
     /// single transaction.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Identity`] if `alice_identity` fails verification,
+    /// Returns [`Error::Identity`] if `alice_ik_public` fails verification,
     /// [`Error::Crypto`] if a key is non-canonical or low-order,
     /// [`Error::PreKey`] if the referenced signed or one-time pre-key is
     /// missing or already spent, or a decryption error if `initial_message`
     /// fails to authenticate.
     pub fn create_inbound_session(
         &mut self,
-        alice_identity: &IdentityKeyPublic,
-        outbound_keys: &OutboundSessionKeys,
+        alice_ik_public: IdentityKeyPublic,
+        outbound_session_keys: &OutboundSessionKeys,
         initial_message: &RatchetMessage,
     ) -> Result<(Session, Vec<u8>), Error> {
-        alice_identity.verify()?;
-        outbound_keys.ephemeral_key_public.validate()?;
+        alice_ik_public.verify()?;
+        outbound_session_keys.ephemeral_key_public.validate()?;
 
         let spk = self
             .spk_store
-            .get(outbound_keys.spk_id)
+            .get(outbound_session_keys.spk_id)
             .ok_or_else(|| Error::PreKey("Invalid signed pre-key Id".to_string()))?;
 
-        let otpk = match outbound_keys.otpk_id {
+        let otpk = match outbound_session_keys.otpk_id {
             Some(id) => Some(
                 self.otpk_store
                     .get(id)
@@ -236,21 +211,16 @@ impl Account {
             None => None,
         };
 
-        let ad = Self::derive_session_ad(
-            &alice_identity.dh_public,
-            &alice_identity.signing_public,
-            &self.ik_public(),
-            &self.signing_key_public(),
-            outbound_keys,
-        );
+        let ad =
+            Self::derive_session_ad(&alice_ik_public, &self.ik.public(), outbound_session_keys);
 
         let shared_secret = Handshake::new(&self.config.protocol_info).initiate_for_bob(
             &self.ik,
             spk,
             otpk,
-            alice_identity,
-            &outbound_keys.ephemeral_key_public,
-            &outbound_keys.kem_ciphertext,
+            &alice_ik_public,
+            &outbound_session_keys.ephemeral_key_public,
+            &outbound_session_keys.kem_ciphertext,
         )?;
 
         let mut ratchet = DoubleRatchet::initialize_for_bob(
@@ -264,24 +234,13 @@ impl Account {
         // one-time pre-key, per Signal's PQXDH specification.
         let plaintext = ratchet.decrypt(initial_message)?;
 
-        if let Some(id) = outbound_keys.otpk_id {
+        if let Some(id) = outbound_session_keys.otpk_id {
             let _ = self.otpk_store.take(id);
         }
 
-        let session_id = Self::derive_session_id(
-            &alice_identity.dh_public,
-            &alice_identity.signing_public,
-            &self.ik_public(),
-            &self.signing_key_public(),
-            outbound_keys,
-        );
-        let session = Session::new(
-            session_id,
-            alice_identity.dh_public,
-            alice_identity.signing_public,
-            ratchet,
-            None,
-        );
+        let session_id =
+            Self::derive_session_id(&alice_ik_public, &self.ik.public(), outbound_session_keys);
+        let session = Session::new(session_id, alice_ik_public, ratchet, None);
 
         Ok((session, plaintext))
     }
@@ -344,19 +303,18 @@ impl Account {
     /// pre-key ID, the optional one-time pre-key ID, the initiator's ephemeral
     /// X25519 public key, and the ML-KEM-1024 ciphertext.
     pub fn derive_session_id(
-        initiator_ik: &X25519PublicKey,
-        initiator_signing_key: &VerifyingKey,
-        responder_ik: &X25519PublicKey,
-        responder_signing_key: &VerifyingKey,
+        initiator_ik_public: &IdentityKeyPublic,
+        responder_ik_public: &IdentityKeyPublic,
         outbound_keys: &OutboundSessionKeys,
     ) -> String {
         let mut hasher = Sha256::new();
 
-        hasher.update(initiator_ik.as_bytes());
-        hasher.update(initiator_signing_key.as_bytes());
-        hasher.update(responder_ik.as_bytes());
-        hasher.update(responder_signing_key.as_bytes());
+        hasher.update(initiator_ik_public.dh_public.as_bytes());
+        hasher.update(initiator_ik_public.signing_public.as_bytes());
+        hasher.update(responder_ik_public.dh_public.as_bytes());
+        hasher.update(responder_ik_public.signing_public.as_bytes());
         hasher.update(outbound_keys.spk_id.to_be_bytes());
+
         match outbound_keys.otpk_id {
             Some(id) => {
                 hasher.update([1u8]);
@@ -364,6 +322,7 @@ impl Account {
             }
             None => hasher.update([0u8]),
         }
+
         hasher.update(outbound_keys.ephemeral_key_public.as_bytes());
         hasher.update(outbound_keys.kem_ciphertext.as_bytes());
 
@@ -381,20 +340,19 @@ impl Account {
     /// `kem_ciphertext`), so altering any handshake field breaks AEAD
     /// authentication on every message in the session.
     fn derive_session_ad(
-        initiator_ik: &X25519PublicKey,
-        initiator_signing_key: &VerifyingKey,
-        responder_ik: &X25519PublicKey,
-        responder_signing_key: &VerifyingKey,
+        initiator_ik_public: &IdentityKeyPublic,
+        responder_ik_public: &IdentityKeyPublic,
         outbound_keys: &OutboundSessionKeys,
     ) -> Box<[u8; 64]> {
         let mut hasher = Sha512::new();
 
         hasher.update(b"Zealot-Session-AD-v4");
-        hasher.update(initiator_ik.as_bytes());
-        hasher.update(initiator_signing_key.as_bytes());
-        hasher.update(responder_ik.as_bytes());
-        hasher.update(responder_signing_key.as_bytes());
+        hasher.update(initiator_ik_public.dh_public.as_bytes());
+        hasher.update(initiator_ik_public.signing_public.as_bytes());
+        hasher.update(responder_ik_public.dh_public.as_bytes());
+        hasher.update(responder_ik_public.signing_public.as_bytes());
         hasher.update(outbound_keys.spk_id.to_be_bytes());
+
         match outbound_keys.otpk_id {
             Some(id) => {
                 hasher.update([1u8]);
@@ -402,6 +360,7 @@ impl Account {
             }
             None => hasher.update([0u8]),
         }
+
         hasher.update(outbound_keys.ephemeral_key_public.as_bytes());
         hasher.update(outbound_keys.kem_ciphertext.as_bytes());
 
@@ -493,7 +452,7 @@ mod tests {
             spk_kem_1, rotated.kem_public,
             "spk KEM half should have rotated"
         );
-        assert!(rotated.verify(&account.signing_key_public()).is_ok());
+        assert!(rotated.verify(&account.ik_public().signing_public).is_ok());
     }
 
     #[test]
@@ -511,7 +470,7 @@ mod tests {
             .clone();
 
         let (b_ses, plaintext) = b_acc
-            .create_inbound_session(&a_acc.identity_public(), &handshake_keys, &first_msg)
+            .create_inbound_session(a_acc.ik_public(), &handshake_keys, &first_msg)
             .unwrap();
         assert_eq!(plaintext, b"hello bob");
 
@@ -526,9 +485,7 @@ mod tests {
         );
 
         assert_eq!(a_ses.peer_ik_public(), b_acc.ik_public());
-        assert_eq!(a_ses.peer_signing_key_public(), b_acc.signing_key_public());
         assert_eq!(b_ses.peer_ik_public(), a_acc.ik_public());
-        assert_eq!(b_ses.peer_signing_key_public(), a_acc.signing_key_public());
     }
 
     #[test]
@@ -541,14 +498,22 @@ mod tests {
         let a_ses = a.create_outbound_session(&b_pkb).unwrap();
         let keys = a_ses.handshake_keys().unwrap().clone();
 
-        let ad = |a_ik: &Account, a_sk: &Account, b_ik: &Account, b_sk: &Account, k: &OutboundSessionKeys| {
-            Account::derive_session_ad(
-                &a_ik.ik_public(),
-                &a_sk.signing_key_public(),
-                &b_ik.ik_public(),
-                &b_sk.signing_key_public(),
-                k,
-            )
+        let ad = |a_ik: &Account,
+                  a_sk: &Account,
+                  b_ik: &Account,
+                  b_sk: &Account,
+                  k: &OutboundSessionKeys| {
+            let initiator = IdentityKeyPublic {
+                dh_public: a_ik.ik_public().dh_public,
+                signing_public: a_sk.ik_public().signing_public,
+                binding_signature: a_ik.ik_public().binding_signature,
+            };
+            let responder = IdentityKeyPublic {
+                dh_public: b_ik.ik_public().dh_public,
+                signing_public: b_sk.ik_public().signing_public,
+                binding_signature: b_ik.ik_public().binding_signature,
+            };
+            Account::derive_session_ad(&initiator, &responder, k)
         };
 
         let honest = ad(&a, &a, &b, &b, &keys);
@@ -610,14 +575,10 @@ mod tests {
             let forged_keys = OutboundSessionKeys {
                 spk_id: published.spk.id,
                 otpk_id: Some(id),
-                ephemeral_key_public: mallory.ik_public(),
+                ephemeral_key_public: mallory.ik_public().dh_public,
                 kem_ciphertext: MlKem1024Ciphertext::from([0u8; 1568]),
             };
-            let result = bob.create_inbound_session(
-                &mallory.identity_public(),
-                &forged_keys,
-                &junk_msg,
-            );
+            let result = bob.create_inbound_session(mallory.ik_public(), &forged_keys, &junk_msg);
             assert!(result.is_err(), "forged handshake must fail");
         }
 
@@ -626,7 +587,7 @@ mod tests {
 
         // Honest Alice's initiation still succeeds and consumes only her key.
         let (_bob_session, plaintext) = bob
-            .create_inbound_session(&alice.identity_public(), &alice_keys, &alice_msg)
+            .create_inbound_session(alice.ik_public(), &alice_keys, &alice_msg)
             .unwrap();
         assert_eq!(plaintext, b"from honest alice");
         assert_eq!(bob.otpk_store.count(), initial_count - 1);
@@ -647,19 +608,19 @@ mod tests {
         let mallory_keys = mallory_ses.handshake_keys().unwrap().clone();
 
         let forged_identity = IdentityKeyPublic {
-            dh_public: mallory.ik_public(),
-            signing_public: alice.signing_key_public(),
-            binding_signature: mallory.identity_public().binding_signature,
+            dh_public: mallory.ik_public().dh_public,
+            signing_public: alice.ik_public().signing_public,
+            binding_signature: mallory.ik_public().binding_signature,
         };
         assert!(matches!(
-            bob.create_inbound_session(&forged_identity, &mallory_keys, &mallory_msg),
+            bob.create_inbound_session(forged_identity, &mallory_keys, &mallory_msg),
             Err(Error::Identity(_))
         ));
 
         // Case B: Mallory replays Alice's genuine self-certified IdentityKeyPublic,
         // but encrypted with Mallory's own X25519 private key (lacking Alice's DH secret).
         assert!(
-            bob.create_inbound_session(&alice.identity_public(), &mallory_keys, &mallory_msg)
+            bob.create_inbound_session(alice.ik_public(), &mallory_keys, &mallory_msg)
                 .is_err()
         );
 
@@ -700,7 +661,7 @@ mod tests {
 
         // Honest delivery succeeds.
         let (_, plaintext) = bob
-            .create_inbound_session(&alice.identity_public(), &honest_keys, &first_msg)
+            .create_inbound_session(alice.ik_public(), &honest_keys, &first_msg)
             .unwrap();
         assert_eq!(plaintext, b"wire transfer");
 
@@ -712,7 +673,7 @@ mod tests {
         replayed_keys.ephemeral_key_public = X25519PublicKey::from(ek);
 
         assert!(
-            bob.create_inbound_session(&alice.identity_public(), &replayed_keys, &first_msg)
+            bob.create_inbound_session(alice.ik_public(), &replayed_keys, &first_msg)
                 .is_err()
         );
     }
@@ -731,7 +692,7 @@ mod tests {
 
         let otpk_count = b_acc.otpk_store.count();
         let (mut b_sess, plaintext) = b_acc
-            .create_inbound_session(&a_acc.identity_public(), &handshake_keys, &message)
+            .create_inbound_session(a_acc.ik_public(), &handshake_keys, &message)
             .unwrap();
 
         assert_eq!(plaintext, b"hello, world!");
@@ -756,7 +717,7 @@ mod tests {
         let otpk_count = b_acc.otpk_store.count();
 
         let result =
-            b_acc.create_inbound_session(&a_acc.identity_public(), &handshake_keys, &tampered_msg);
+            b_acc.create_inbound_session(a_acc.ik_public(), &handshake_keys, &tampered_msg);
         assert!(result.is_err());
 
         assert_eq!(b_acc.otpk_store.count(), otpk_count);
@@ -781,7 +742,7 @@ mod tests {
         let refill = bob.replenish_otpks(0);
         assert_eq!(refill.len(), max_otpks);
         for key in refill.values() {
-            assert!(key.verify(&bob.signing_key_public()).is_ok());
+            assert!(key.verify(&bob.ik_public().signing_public).is_ok());
         }
     }
 
@@ -799,7 +760,7 @@ mod tests {
         assert_eq!(handshake_keys.otpk_id, None);
 
         let (_b_ses, plaintext) = b_acc
-            .create_inbound_session(&a_acc.identity_public(), &handshake_keys, &message)
+            .create_inbound_session(a_acc.ik_public(), &handshake_keys, &message)
             .unwrap();
         assert_eq!(plaintext, b"hello, world!");
     }
@@ -838,12 +799,12 @@ mod tests {
         assert!(handshake_keys.otpk_id.is_some());
 
         b_acc
-            .create_inbound_session(&a_acc.identity_public(), &handshake_keys, &message)
+            .create_inbound_session(a_acc.ik_public(), &handshake_keys, &message)
             .unwrap();
 
         assert!(
             b_acc
-                .create_inbound_session(&a_acc.identity_public(), &handshake_keys, &message)
+                .create_inbound_session(a_acc.ik_public(), &handshake_keys, &message)
                 .is_err(),
             "a spent otpk must not be reusable"
         );

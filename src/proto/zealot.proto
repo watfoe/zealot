@@ -63,7 +63,6 @@ message SessionProto {
     bytes peer_ik_public = 2;
     RatchetProto ratchet = 3;
     optional OutboundSessionKeysProto handshake_keys = 4;
-    bytes peer_signing_key_public = 5;
     uint32 version = 6;
 }
 
@@ -116,7 +115,6 @@ message InboundGroupSessionProto {
     bytes verifying_key = 3;
     ChainProto chain = 4;
     bytes sender_ik_public = 5;
-    bytes sender_signing_key_public = 6;
     repeated GroupSkippedKeyProto skipped_keys = 7;
     bytes ad = 8;
 }
