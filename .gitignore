@@ -9,3 +9,5 @@ FIXES.md
 
 /fuzz/in/account_decode
 /fuzz/in/session_decode
+/fuzz/in/group_session_decode
+/fuzz/in/group_msg_decrypt

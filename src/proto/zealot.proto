@@ -1,14 +1,23 @@
 syntax = "proto3";
 package zealot;
 
-message X3dhPublicKeysProto {
-    bytes ik_public = 1;
-    bytes signing_key_public = 2;
-    uint32 spk_id = 3;
-    bytes spk_public = 4;
-    bytes signature = 5;
-    optional bytes otpk_public = 6;
-    optional uint32 otpk_id = 7;
+message IdentityKeyPublicProto {
+    bytes dh_public = 1;
+    bytes signing_public = 2;
+    bytes binding_signature = 3;
+}
+
+message PreKeyPublicProto {
+    uint32 id = 1;
+    bytes dh_public = 2;
+    bytes kem_public = 3;
+    bytes signature = 4;
+}
+
+message PreKeyBundleProto {
+    IdentityKeyPublicProto identity = 1;
+    PreKeyPublicProto spk = 2;
+    optional PreKeyPublicProto otpk = 3;
 }
 
 message AccountProto {
@@ -39,20 +48,22 @@ message AccountConfigProto {
     uint64 max_otpks = 4;
     uint64 max_spks = 5;
     bytes protocol_info = 6;
+    uint64 otpk_lifetime_secs = 7;
 }
 
-message OutboundSessionX3dhKeysProto {
+message OutboundSessionKeysProto {
     uint32 spk_id = 1;
     optional uint32 otpk_id = 2;
     bytes ephemeral_key_public = 3;
+    bytes kem_ciphertext = 4;
 }
 
 message SessionProto {
     string session_id = 1;
     bytes peer_ik_public = 2;
     RatchetProto ratchet = 3;
-    optional OutboundSessionX3dhKeysProto x3dh_keys = 4;
-    bytes peer_signing_key_public = 5;
+    optional OutboundSessionKeysProto handshake_keys = 4;
+    uint32 version = 6;
 }
 
 message RatchetProto {
@@ -86,4 +97,29 @@ message RatchetStateProto {
 message ChainProto {
     bytes chain_key = 1;
     uint32 index = 2;
+}
+
+message OutboundGroupSessionProto {
+    uint32 version = 1;
+    bytes group_id = 2;
+    bytes signing_key = 3;
+    ChainProto chain = 4;
+    bytes ad = 5;
+    uint64 created_at = 6;
+    repeated bytes shared_with = 7;
+}
+
+message InboundGroupSessionProto {
+    uint32 version = 1;
+    bytes group_id = 2;
+    bytes verifying_key = 3;
+    ChainProto chain = 4;
+    bytes sender_ik_public = 5;
+    repeated GroupSkippedKeyProto skipped_keys = 7;
+    bytes ad = 8;
+}
+
+message GroupSkippedKeyProto {
+    uint32 iteration = 1;
+    bytes message_key = 2;
 }

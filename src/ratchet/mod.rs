@@ -3,7 +3,7 @@ mod message;
 mod skipped;
 mod state;
 
-use crate::X3DHSharedSecret;
+use crate::HandshakeSharedSecret;
 use crate::error::Error;
 pub(crate) use crate::ratchet::chain::{Chain, MessageKey};
 use crate::ratchet::message::MessageHeader;
@@ -11,8 +11,8 @@ pub use crate::ratchet::message::RatchetMessage;
 use crate::ratchet::skipped::MAX_SKIPPED_MESSAGE_KEYS;
 pub(crate) use crate::ratchet::skipped::SkippedKeys;
 pub(crate) use crate::ratchet::state::RatchetState;
+use crate::try_generate_random_seed;
 use crate::{X25519PublicKey, X25519Secret};
-use crate::{generate_random_seed, try_generate_random_seed};
 use aes_gcm_siv::aead::Aead;
 use aes_gcm_siv::{Aes256GcmSiv, KeyInit, Nonce};
 use hkdf::Hkdf;
@@ -47,6 +47,9 @@ fn hkdf_expand(hkdf: &Hkdf<Sha256>, info: &[u8], okm: &mut [u8]) {
     hkdf.expand(info, okm)
         .expect("HKDF output length is within bounds");
 }
+
+/// HKDF label for the keys that encrypt a pairwise message body.
+const MESSAGE_KEYS_INFO: &[u8] = b"Zealot-E2E-Keys";
 
 /// A new root key, a new chain key and the next header key, in that order.
 type RootKdfOutput = (Box<[u8; 32]>, Box<[u8; 32]>, Box<[u8; 32]>);
@@ -94,19 +97,19 @@ impl DoubleRatchet {
 
     /// Initializes a ratchet for the initiator (Alice).
     ///
-    /// This is typically called by Alice after the X3DH key agreement,
-    /// using the shared secret from X3DH and Bob's signed pre-key.
+    /// This is typically called by Alice after the initial handshake,
+    /// using the derived shared secret and Bob's signed pre-key.
     pub fn initialize_for_alice(
-        mut shared_secret: X3DHSharedSecret,
+        mut shared_secret: HandshakeSharedSecret,
         bob_public_key: &X25519PublicKey,
         max_skipped_messages: u32,
         ad: Box<[u8; 64]>,
-    ) -> Self {
-        let seed = generate_random_seed();
+    ) -> Result<Self, Error> {
+        let seed = try_generate_random_seed()?;
         let dh_pair = X25519Secret::from(seed);
 
-        // Perform initial DH and KDF
-        let dh_output = dh_pair.dh(bob_public_key);
+        // Perform initial validated DH and KDF
+        let dh_output = dh_pair.dh_checked(bob_public_key)?;
         let (new_root_key, chain_key, next_sending_header_key) =
             Self::kdf_rk_he(&shared_secret.0, dh_output);
 
@@ -118,7 +121,7 @@ impl DoubleRatchet {
         // Initialize chains
         let sending_chain = Chain::new(chain_key);
 
-        Self {
+        Ok(Self {
             state: RatchetState {
                 ad,
                 root_key: new_root_key,
@@ -136,15 +139,15 @@ impl DoubleRatchet {
             },
             skipped_message_keys: SkippedKeys::default(),
             max_skip: max_skipped_messages,
-        }
+        })
     }
 
     /// Initializes a ratchet for the responder (Bob).
     ///
     /// This is typically called by Bob after processing
-    /// the X3DH key agreement initiated by Alice.
+    /// the initial handshake initiated by Alice.
     pub fn initialize_for_bob(
-        shared_secret: X3DHSharedSecret,
+        shared_secret: HandshakeSharedSecret,
         dh_pair: X25519Secret,
         max_skipped_messages: u32,
         ad: Box<[u8; 64]>,
@@ -242,7 +245,7 @@ impl DoubleRatchet {
         let ciphertext = with_ad_buffer(|buffer| {
             buffer.extend_from_slice(self.state.ad.as_slice());
             buffer.extend_from_slice(&encrypted_header);
-            Self::encrypt_message(message_key.as_bytes(), plaintext, buffer)
+            Self::encrypt_message(message_key.as_bytes(), MESSAGE_KEYS_INFO, plaintext, buffer)
         })?;
 
         self.state.sending_chain = sending_chain;
@@ -286,13 +289,21 @@ impl DoubleRatchet {
         }
     }
 
-    /// Encrypt a message
-    fn encrypt_message(key: &[u8; 32], plaintext: &[u8], ad: &[u8]) -> Result<Vec<u8>, Error> {
+    /// Encrypts a message under a single-use message key.
+    ///
+    /// `info` separates the keys derived for one protocol from those derived
+    /// for another, so a message key can never be put to work in both.
+    pub(crate) fn encrypt_message(
+        key: &[u8; 32],
+        info: &[u8],
+        plaintext: &[u8],
+        ad: &[u8],
+    ) -> Result<Vec<u8>, Error> {
         // Derive encryption key and IV from the message key
         let hkdf = Hkdf::<Sha256>::new(None, key);
 
         let mut derived_material = Box::new([0u8; 44]);
-        hkdf_expand(&hkdf, b"Zealot-E2E-Keys", derived_material.as_mut_slice());
+        hkdf_expand(&hkdf, info, derived_material.as_mut_slice());
 
         let ciphertext = Self::seal(&derived_material, plaintext, ad);
 
@@ -512,7 +523,12 @@ impl DoubleRatchet {
         with_ad_buffer(|buffer| {
             buffer.extend_from_slice(ad);
             buffer.extend_from_slice(&message.header);
-            Self::decrypt_message(message_key.as_bytes(), &message.ciphertext, buffer)
+            Self::decrypt_message(
+                message_key.as_bytes(),
+                MESSAGE_KEYS_INFO,
+                &message.ciphertext,
+                buffer,
+            )
         })
     }
 
@@ -560,7 +576,7 @@ impl DoubleRatchet {
         state.sending_header_key = Some(state.next_sending_header_key.clone());
 
         // Derive new receiving chain
-        let dh_output = state.dh_pair.dh(&header.public_key);
+        let dh_output = state.dh_pair.dh_checked(&header.public_key)?;
         let (new_root_key, chain_key, next_header_key) =
             Self::kdf_rk_he(&state.root_key, dh_output);
         state.root_key = new_root_key;
@@ -571,7 +587,7 @@ impl DoubleRatchet {
         state.dh_pair = X25519Secret::from(seed);
 
         // Derive new sending chain
-        let dh_output = state.dh_pair.dh(&header.public_key);
+        let dh_output = state.dh_pair.dh_checked(&header.public_key)?;
         let (new_root_key, chain_key, next_header_key) =
             Self::kdf_rk_he(&state.root_key, dh_output);
         state.root_key = new_root_key;
@@ -581,11 +597,18 @@ impl DoubleRatchet {
         Ok(())
     }
 
-    fn decrypt_message(key: &[u8; 32], ciphertext: &[u8], ad: &[u8]) -> Result<Vec<u8>, Error> {
+    /// Decrypts a message under a single-use message key. See
+    /// [`Self::encrypt_message`] for `info`.
+    pub(crate) fn decrypt_message(
+        key: &[u8; 32],
+        info: &[u8],
+        ciphertext: &[u8],
+        ad: &[u8],
+    ) -> Result<Vec<u8>, Error> {
         let hkdf = Hkdf::<Sha256>::new(None, key.as_slice());
 
         let mut derived_material = Box::new([0u8; 44]);
-        hkdf_expand(&hkdf, b"Zealot-E2E-Keys", derived_material.as_mut_slice());
+        hkdf_expand(&hkdf, info, derived_material.as_mut_slice());
 
         let plaintext = Self::unseal(&derived_material, ciphertext, ad);
 
@@ -622,22 +645,23 @@ mod tests {
         let b_spk = SignedPreKey::new(1);
 
         // For simplicity, let's create a dummy shared secret
-        let shared_secret = generate_random_seed();
+        let shared_secret = try_generate_random_seed().unwrap();
 
         let mut ad = Box::new([0u8; 64]);
         SysRng.try_fill_bytes(ad.as_mut_slice()).unwrap();
 
         // Initialize ratchets
         let a_dr = DoubleRatchet::initialize_for_alice(
-            X3DHSharedSecret(shared_secret.clone()),
-            &b_spk.public_key(),
+            HandshakeSharedSecret(shared_secret.clone()),
+            &b_spk.dh_public(),
             20,
             ad.clone(),
-        );
+        )
+        .unwrap();
 
         let b_dr = DoubleRatchet::initialize_for_bob(
-            X3DHSharedSecret(shared_secret),
-            b_spk.key_pair(),
+            HandshakeSharedSecret(shared_secret),
+            b_spk.dh_key_pair(),
             20,
             ad,
         );

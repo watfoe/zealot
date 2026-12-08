@@ -3,8 +3,8 @@
 mod types;
 pub use types::*;
 
-mod x3dh;
-pub use x3dh::*;
+mod handshake;
+pub use handshake::*;
 
 mod ratchet;
 pub use ratchet::*;
@@ -14,6 +14,9 @@ pub use error::Error;
 
 mod account;
 pub use account::*;
+
+mod group;
+pub use group::*;
 
 mod proto;
 pub use proto::*;
