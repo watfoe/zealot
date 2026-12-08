@@ -307,4 +307,101 @@ mod integration_tests {
         let replenished = a_acc.replenish_otpks(0);
         assert_eq!(replenished.len(), a_acc.config().max_otpks);
     }
+
+    /// Both ends of a pairwise session from `initiator` to `responder`.
+    fn create_session_pair(initiator: &Account, responder: &mut Account) -> (Session, Session) {
+        let mut outbound = initiator
+            .create_outbound_session(&create_test_pkb(responder))
+            .unwrap();
+        let init_msg = outbound.encrypt(b"init").unwrap();
+        let keys = outbound.handshake_keys().unwrap().clone();
+        let (inbound, plaintext) = responder
+            .create_inbound_session(&initiator.identity_public(), &keys, &init_msg)
+            .unwrap();
+        assert_eq!(plaintext, b"init");
+        (outbound, inbound)
+    }
+
+    #[test]
+    fn test_group_messaging_lifecycle() {
+        use std::collections::HashMap;
+        use zealot::{GroupMessage, InboundGroupSession, OutboundGroupSession, RatchetMessage};
+
+        let group_id = b"hiking trip";
+        let a_acc = Account::new(None);
+        let mut b_acc = Account::new(None);
+        let mut c_acc = Account::new(None);
+
+        let (mut a_b, mut b_a) = create_session_pair(&a_acc, &mut b_acc);
+        let (mut a_c, mut c_a) = create_session_pair(&a_acc, &mut c_acc);
+
+        let mut b_inbound: HashMap<[u8; 32], InboundGroupSession> = HashMap::new();
+        let mut c_inbound: HashMap<[u8; 32], InboundGroupSession> = HashMap::new();
+
+        let mut a_group = a_acc.create_outbound_group_session(group_id).unwrap();
+        for (session, peer_session, store) in [
+            (&mut a_b, &mut b_a, &mut b_inbound),
+            (&mut a_c, &mut c_a, &mut c_inbound),
+        ] {
+            assert!(!a_group.is_shared_with(session));
+            let wire = a_group.share_with(session).unwrap().to_bytes();
+            assert!(a_group.is_shared_with(session));
+
+            let inbound = peer_session
+                .accept_group_session(&RatchetMessage::from_bytes(&wire).unwrap())
+                .unwrap();
+            assert_eq!(inbound.group_id(), group_id);
+            assert_eq!(inbound.sender_ik_public(), a_acc.ik_public());
+            store.insert(inbound.session_id(), inbound);
+        }
+
+        let wire = a_group
+            .encrypt(b"who is bringing the map?")
+            .unwrap()
+            .to_bytes();
+        let a_group = OutboundGroupSession::deserialize(&a_group.serialize().unwrap()).unwrap();
+        for store in [&mut b_inbound, &mut c_inbound] {
+            let message = GroupMessage::from_bytes(&wire).unwrap();
+            let stored = store.remove(message.session_id()).unwrap();
+            let mut inbound =
+                InboundGroupSession::deserialize(&stored.serialize().unwrap()).unwrap();
+            assert_eq!(
+                inbound.decrypt(&message).unwrap(),
+                b"who is bringing the map?"
+            );
+            store.insert(inbound.session_id(), inbound);
+        }
+
+        let direct = a_b.encrypt(b"just between us").unwrap();
+        assert_eq!(b_a.decrypt(&direct).unwrap(), b"just between us");
+
+        // Carol leaves. Alice replaces her key and shares it with Bob only.
+        let old_session_id = a_group.session_id();
+        let mut a_group = a_acc.create_outbound_group_session(group_id).unwrap();
+        assert_ne!(a_group.session_id(), old_session_id);
+        assert!(!a_group.is_shared_with(&a_b));
+
+        let inbound = b_a
+            .accept_group_session(&a_group.share_with(&mut a_b).unwrap())
+            .unwrap();
+        b_inbound.insert(inbound.session_id(), inbound);
+
+        let message = a_group.encrypt(b"carol is gone").unwrap();
+        assert_eq!(
+            b_inbound
+                .get_mut(message.session_id())
+                .unwrap()
+                .decrypt(&message)
+                .unwrap(),
+            b"carol is gone"
+        );
+        assert!(!c_inbound.contains_key(message.session_id()));
+        assert!(
+            c_inbound
+                .get_mut(&old_session_id)
+                .unwrap()
+                .decrypt(&message)
+                .is_err()
+        );
+    }
 }

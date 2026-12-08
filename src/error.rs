@@ -41,6 +41,22 @@ pub enum Error {
     #[error("Message decryption failed")]
     MessageDecryptionFailed,
 
+    /// A group message's signature did not verify against the sender key of
+    /// the group session it names.
+    ///
+    /// Every member of a group holds the keys needed to encrypt for it, so the
+    /// signature is what ties a message to one sender. A failure means the
+    /// message was forged or altered, or that it was signed by someone other
+    /// than the member this group session was accepted from. Callers should
+    /// drop it.
+    #[error("Group message signature verification failed")]
+    SignatureVerificationFailed,
+
+    /// An outbound group session has encrypted as many messages as its
+    /// counter can express and must be replaced with a new one.
+    #[error("Group session is exhausted and must be rotated")]
+    GroupSessionExhausted,
+
     /// Session is in an invalid state.
     #[error("Session state error")]
     Session,

@@ -2,13 +2,13 @@ use crate::handshake::{ONE_TIME_PRE_KEY_BYTES_LEN, SIGNED_PRE_KEY_BYTES_LEN};
 use crate::ratchet::{Chain, MessageKey, RatchetState, SkippedKeys};
 use crate::types::X25519Secret;
 use crate::{
-    Account, AccountConfig, DoubleRatchet, Error, IdentityKey, ML_KEM_1024_CIPHERTEXT_LEN,
-    MlKem1024Ciphertext, OneTimePreKey, OutboundSessionKeys, Session, SignedPreKey,
-    X25519PublicKey,
+    Account, AccountConfig, DoubleRatchet, Error, IdentityKey, InboundGroupSession,
+    ML_KEM_1024_CIPHERTEXT_LEN, MlKem1024Ciphertext, OneTimePreKey, OutboundGroupSession,
+    OutboundSessionKeys, Session, SignedPreKey, X25519PublicKey,
 };
-use ed25519_dalek::VerifyingKey;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use prost::Message;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, UNIX_EPOCH};
 use zeroize::Zeroize;
 
@@ -495,6 +495,9 @@ fn deserialize_ratchet(proto: RatchetProto) -> Result<DoubleRatchet, Error> {
     })
 }
 
+/// Schema version written into serialized group sessions.
+const GROUP_SESSION_VERSION: u32 = 1;
+
 /// Reads a fixed-length field of a serialized blob.
 fn stored_bytes<const N: usize>(bytes: &[u8], what: &str) -> Result<[u8; N], Error> {
     <[u8; N]>::try_from(bytes).map_err(|_| Error::Serde(format!("Invalid {what} length")))
@@ -503,6 +506,166 @@ fn stored_bytes<const N: usize>(bytes: &[u8], what: &str) -> Result<[u8; N], Err
 fn stored_verifying_key(bytes: &[u8], what: &str) -> Result<VerifyingKey, Error> {
     VerifyingKey::from_bytes(&stored_bytes(bytes, what)?)
         .map_err(|_| Error::Serde(format!("Invalid {what}")))
+}
+
+fn stored_chain(proto: Option<ChainProto>) -> Result<Chain, Error> {
+    let mut proto = proto.ok_or_else(|| Error::Serde("Missing chain".to_string()))?;
+    let chain_key = stored_bytes::<32>(&proto.chain_key, "chain key").map(Box::new);
+    proto.chain_key.zeroize();
+
+    let mut chain = Chain::new(chain_key?);
+    chain.set_index(proto.index);
+
+    Ok(chain)
+}
+
+fn check_group_session_version(version: u32) -> Result<(), Error> {
+    if version == GROUP_SESSION_VERSION {
+        Ok(())
+    } else {
+        Err(Error::Serde(format!(
+            "Unsupported group session version: {version}"
+        )))
+    }
+}
+
+impl OutboundGroupSession {
+    /// Serialize the session to Protocol Buffers format
+    pub fn serialize(&self) -> Result<Vec<u8>, Error> {
+        let created_at = self
+            .created_at
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        let mut proto = OutboundGroupSessionProto {
+            version: GROUP_SESSION_VERSION,
+            group_id: self.group_id.clone(),
+            signing_key: self.signing_key.to_bytes().to_vec(),
+            chain: Some(ChainProto {
+                chain_key: self.chain.chain_key.to_vec(),
+                index: self.chain.index,
+            }),
+            ad: self.ad.to_vec(),
+            created_at,
+            // A `BTreeSet`, so the order and therefore the output is stable.
+            shared_with: self.shared_with.iter().map(|id| id.to_vec()).collect(),
+        };
+
+        let mut buf = Vec::new();
+        let encoded = proto.encode(&mut buf);
+        proto.signing_key.zeroize();
+        if let Some(chain) = proto.chain.as_mut() {
+            chain.chain_key.zeroize();
+        }
+        encoded.map_err(|err| Error::Serde(format!("Failed to encode group session: {err:?}")))?;
+
+        Ok(buf)
+    }
+
+    /// Deserialize a session from Protocol Buffers format
+    pub fn deserialize(bytes: &[u8]) -> Result<Self, Error> {
+        let mut proto = OutboundGroupSessionProto::decode(bytes)
+            .map_err(|err| Error::Serde(format!("Failed to decode group session: {err:?}")))?;
+        check_group_session_version(proto.version)?;
+
+        let signing_seed = stored_bytes::<32>(&proto.signing_key, "group signing key");
+        proto.signing_key.zeroize();
+        let mut signing_seed = signing_seed?;
+        let signing_key = Box::new(SigningKey::from_bytes(&signing_seed));
+        signing_seed.zeroize();
+
+        let chain = stored_chain(proto.chain.take())?;
+
+        let created_at = UNIX_EPOCH
+            .checked_add(Duration::from_secs(proto.created_at))
+            .ok_or_else(|| Error::Serde("Group session timestamp out of range".to_string()))?;
+
+        let mut shared_with = BTreeSet::new();
+        for identity in &proto.shared_with {
+            shared_with.insert(stored_bytes::<64>(identity, "group member identity")?);
+        }
+
+        Ok(OutboundGroupSession {
+            group_id: proto.group_id,
+            signing_key,
+            chain,
+            ad: stored_bytes(&proto.ad, "group associated data")?,
+            created_at,
+            shared_with,
+        })
+    }
+}
+
+impl InboundGroupSession {
+    /// Serialize the session to Protocol Buffers format
+    pub fn serialize(&self) -> Result<Vec<u8>, Error> {
+        let mut proto = InboundGroupSessionProto {
+            version: GROUP_SESSION_VERSION,
+            group_id: self.group_id.clone(),
+            verifying_key: self.verifying_key.to_bytes().to_vec(),
+            chain: Some(ChainProto {
+                chain_key: self.chain.chain_key.to_vec(),
+                index: self.chain.index,
+            }),
+            sender_ik_public: self.sender_ik_public.to_bytes().to_vec(),
+            sender_signing_key_public: self.sender_signing_key_public.to_bytes().to_vec(),
+            skipped_keys: self
+                .skipped
+                .iter()
+                .map(|(iteration, key)| GroupSkippedKeyProto {
+                    iteration: *iteration,
+                    message_key: key.as_bytes().to_vec(),
+                })
+                .collect(),
+            ad: self.ad.to_vec(),
+        };
+
+        let mut buf = Vec::new();
+        let encoded = proto.encode(&mut buf);
+        if let Some(chain) = proto.chain.as_mut() {
+            chain.chain_key.zeroize();
+        }
+        for key in proto.skipped_keys.iter_mut() {
+            key.message_key.zeroize();
+        }
+        encoded.map_err(|err| Error::Serde(format!("Failed to encode group session: {err:?}")))?;
+
+        Ok(buf)
+    }
+
+    /// Deserialize a session from Protocol Buffers format
+    pub fn deserialize(bytes: &[u8]) -> Result<Self, Error> {
+        let mut proto = InboundGroupSessionProto::decode(bytes)
+            .map_err(|err| Error::Serde(format!("Failed to decode group session: {err:?}")))?;
+        check_group_session_version(proto.version)?;
+
+        let mut session = InboundGroupSession {
+            verifying_key: stored_verifying_key(&proto.verifying_key, "group session key")?,
+            group_id: std::mem::take(&mut proto.group_id),
+            sender_ik_public: X25519PublicKey::from(stored_bytes::<32>(
+                &proto.sender_ik_public,
+                "sender identity key",
+            )?),
+            sender_signing_key_public: stored_verifying_key(
+                &proto.sender_signing_key_public,
+                "sender signing key",
+            )?,
+            chain: stored_chain(proto.chain.take())?,
+            skipped: BTreeMap::new(),
+            ad: stored_bytes(&proto.ad, "group associated data")?,
+        };
+
+        for mut key in proto.skipped_keys {
+            let message_key = stored_bytes::<32>(&key.message_key, "skipped group message key");
+            key.message_key.zeroize();
+            // Goes through the bounded insert, so a blob cannot grow the
+            // store past its limit.
+            session.insert_skipped(key.iteration, MessageKey::from(Box::new(message_key?)));
+        }
+
+        Ok(session)
+    }
 }
 
 #[cfg(test)]

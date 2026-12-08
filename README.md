@@ -6,6 +6,7 @@ A Rust implementation of the Signal Protocol for secure, end-to-end encrypted me
 
 - **Hybrid Post-Quantum Key Agreement (PQXDH)**: Establishes shared secrets between parties asynchronously using X25519 combined with ML-KEM-1024 (FIPS 203)
 - **Double Ratchet Algorithm**: Provides forward secrecy, break-in recovery, and encrypted message headers
+- **Group Messaging**: Sender keys, so a message to a group is encrypted once rather than once per member
 - **Bound Identity Keys**: Ed25519 signing keys cryptographically self-certify their paired X25519 identity keys without breaking plausible deniability
 - **Hybrid Pre-Key Bundles**: Signed pre-keys (X25519 + last-resort ML-KEM-1024) and signed one-time pre-keys (X25519 + ML-KEM-1024)
 - **Independent Session Management**: Sessions can be managed separately from accounts
@@ -107,12 +108,73 @@ let reply = bob_session.encrypt(b"Hi Alice!").expect("Reply failed");
 assert_eq!(alice_session.decrypt(&reply).unwrap(), b"Hi Alice!");
 ```
 
+## Group Messaging
+
+Encrypting a group message separately for each member costs one pairwise encryption per recipient on every message. With sender keys, each member gives every other member a key of their own, once, over the pairwise sessions they already have. After that a message to the group is a single encryption that every member can decrypt.
+
+```rust
+use zealot::{Account, GroupMessage, PreKeyBundle};
+
+let alice = Account::new(None);
+let mut bob = Account::new(None);
+
+// Alice and Bob establish a pairwise session.
+let bundle = bob.prekey_bundle();
+let bob_keys = PreKeyBundle::new(bundle.identity, bundle.spk, None);
+let mut alice_to_bob = alice.create_outbound_session(&bob_keys).unwrap();
+let init_msg = alice_to_bob.encrypt(b"hello").unwrap();
+let outbound_keys = alice_to_bob.handshake_keys().unwrap().clone();
+let (mut bob_from_alice, _) = bob
+    .create_inbound_session(&alice.identity_public(), &outbound_keys, &init_msg)
+    .unwrap();
+
+// Alice creates her sender key for the group and shares it with each member
+// who does not have it yet. This is the only per-member step.
+let mut group = alice.create_outbound_group_session(b"hiking trip").unwrap();
+let mut key_messages = Vec::new();
+for session in [&mut alice_to_bob] {
+    if !group.is_shared_with(session) {
+        key_messages.push(group.share_with(session).unwrap());
+    }
+}
+
+// Sent like any pairwise message, but marked in your transport as a
+// group key so Bob accepts it rather than decrypting it.
+let mut bob_inbound = bob_from_alice
+    .accept_group_session(&key_messages[0])
+    .unwrap();
+assert_eq!(bob_inbound.group_id(), b"hiking trip");
+
+// From here on, every message is one encryption for the whole group.
+let wire = group.encrypt(b"Who is bringing the map?").unwrap().to_bytes();
+
+// Bob finds the right session by the id carried on the message.
+let message = GroupMessage::from_bytes(&wire).unwrap();
+assert_eq!(message.session_id(), &bob_inbound.session_id());
+assert_eq!(
+    bob_inbound.decrypt(&message).unwrap(),
+    b"Who is bringing the map?"
+);
+```
+
+Things to know before using it:
+
+- **A sender key is one-way.** Bob's copy of Alice's key decrypts Alice's messages only. To send to the group, Bob creates and shares a key of his own.
+- **Messages are signed.** Every member holds the key needed to encrypt, so each message also carries a signature only its sender can produce. One member cannot forge a message from another.
+- **Removing a member means rotating.** A removed member keeps every key they were given. Each remaining member must call `create_outbound_group_session` again and share the new key with those who remain. The library cannot do this for you, because it does not know who is in the group.
+- **Rotate periodically too.** A sender key offers no recovery from compromise until it is replaced. `OutboundGroupSession::should_rotate` reports true after 1000 messages or one week.
+- **New members see nothing earlier.** A member can decrypt from the point the key was shared with them, and no further back.
+- **Check membership yourself.** Anyone you have a session with can send you a key for any group id. Confirm the sender belongs to that group before showing their messages in it.
+- **The session id and message number are sent in the clear**, unlike the pairwise protocol, which encrypts its headers.
+
 ## Protocol Details
 
 This implementation follows the Signal Protocol specifications:
 
 - [PQXDH Key Agreement Protocol](https://signal.org/docs/specifications/pqxdh/)
 - [Double Ratchet Algorithm](https://signal.org/docs/specifications/doubleratchet/)
+
+Group messaging follows the sender keys design Signal uses for groups, for which there is no formal specification: a per-sender hash ratchet with a per-sender signature key, distributed over pairwise sessions.
 
 ## Security Considerations
 

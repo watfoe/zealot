@@ -20,5 +20,8 @@ pub use error::Error;
 mod account;
 pub use account::*;
 
+mod group;
+pub use group::*;
+
 mod proto;
 pub use proto::*;

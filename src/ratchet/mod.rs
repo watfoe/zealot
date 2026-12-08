@@ -48,6 +48,9 @@ fn hkdf_expand(hkdf: &Hkdf<Sha256>, info: &[u8], okm: &mut [u8]) {
         .expect("HKDF output length is within bounds");
 }
 
+/// HKDF label for the keys that encrypt a pairwise message body.
+const MESSAGE_KEYS_INFO: &[u8] = b"Zealot-E2E-Keys";
+
 /// A new root key, a new chain key and the next header key, in that order.
 type RootKdfOutput = (Box<[u8; 32]>, Box<[u8; 32]>, Box<[u8; 32]>);
 
@@ -242,7 +245,7 @@ impl DoubleRatchet {
         let ciphertext = with_ad_buffer(|buffer| {
             buffer.extend_from_slice(self.state.ad.as_slice());
             buffer.extend_from_slice(&encrypted_header);
-            Self::encrypt_message(message_key.as_bytes(), plaintext, buffer)
+            Self::encrypt_message(message_key.as_bytes(), MESSAGE_KEYS_INFO, plaintext, buffer)
         })?;
 
         self.state.sending_chain = sending_chain;
@@ -286,13 +289,21 @@ impl DoubleRatchet {
         }
     }
 
-    /// Encrypt a message
-    fn encrypt_message(key: &[u8; 32], plaintext: &[u8], ad: &[u8]) -> Result<Vec<u8>, Error> {
+    /// Encrypts a message under a single-use message key.
+    ///
+    /// `info` separates the keys derived for one protocol from those derived
+    /// for another, so a message key can never be put to work in both.
+    pub(crate) fn encrypt_message(
+        key: &[u8; 32],
+        info: &[u8],
+        plaintext: &[u8],
+        ad: &[u8],
+    ) -> Result<Vec<u8>, Error> {
         // Derive encryption key and IV from the message key
         let hkdf = Hkdf::<Sha256>::new(None, key);
 
         let mut derived_material = Box::new([0u8; 44]);
-        hkdf_expand(&hkdf, b"Zealot-E2E-Keys", derived_material.as_mut_slice());
+        hkdf_expand(&hkdf, info, derived_material.as_mut_slice());
 
         let ciphertext = Self::seal(&derived_material, plaintext, ad);
 
@@ -512,7 +523,12 @@ impl DoubleRatchet {
         with_ad_buffer(|buffer| {
             buffer.extend_from_slice(ad);
             buffer.extend_from_slice(&message.header);
-            Self::decrypt_message(message_key.as_bytes(), &message.ciphertext, buffer)
+            Self::decrypt_message(
+                message_key.as_bytes(),
+                MESSAGE_KEYS_INFO,
+                &message.ciphertext,
+                buffer,
+            )
         })
     }
 
@@ -581,11 +597,18 @@ impl DoubleRatchet {
         Ok(())
     }
 
-    fn decrypt_message(key: &[u8; 32], ciphertext: &[u8], ad: &[u8]) -> Result<Vec<u8>, Error> {
+    /// Decrypts a message under a single-use message key. See
+    /// [`Self::encrypt_message`] for `info`.
+    pub(crate) fn decrypt_message(
+        key: &[u8; 32],
+        info: &[u8],
+        ciphertext: &[u8],
+        ad: &[u8],
+    ) -> Result<Vec<u8>, Error> {
         let hkdf = Hkdf::<Sha256>::new(None, key.as_slice());
 
         let mut derived_material = Box::new([0u8; 44]);
-        hkdf_expand(&hkdf, b"Zealot-E2E-Keys", derived_material.as_mut_slice());
+        hkdf_expand(&hkdf, info, derived_material.as_mut_slice());
 
         let plaintext = Self::unseal(&derived_material, ciphertext, ad);
 

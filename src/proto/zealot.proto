@@ -99,3 +99,29 @@ message ChainProto {
     bytes chain_key = 1;
     uint32 index = 2;
 }
+
+message OutboundGroupSessionProto {
+    uint32 version = 1;
+    bytes group_id = 2;
+    bytes signing_key = 3;
+    ChainProto chain = 4;
+    bytes ad = 5;
+    uint64 created_at = 6;
+    repeated bytes shared_with = 7;
+}
+
+message InboundGroupSessionProto {
+    uint32 version = 1;
+    bytes group_id = 2;
+    bytes verifying_key = 3;
+    ChainProto chain = 4;
+    bytes sender_ik_public = 5;
+    bytes sender_signing_key_public = 6;
+    repeated GroupSkippedKeyProto skipped_keys = 7;
+    bytes ad = 8;
+}
+
+message GroupSkippedKeyProto {
+    uint32 iteration = 1;
+    bytes message_key = 2;
+}
