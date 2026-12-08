@@ -25,7 +25,7 @@ $ cargo afl build
 
 ## Running the Fuzzers
 
-We currently have four fuzzing targets. You must ensure the input directory (`-i`) exists and contains at least one "seed" file (even a dummy one) before starting.
+We currently have six fuzzing targets. You must ensure the input directory (`-i`) exists and contains at least one "seed" file (even a dummy one) before starting.
 
 ### Example: Message Decoding (`msg_decode`)
 
@@ -70,4 +70,20 @@ serialized account carries private key material; they are listed in `.gitignore`
 ```bash
 $ cargo afl fuzz -i in/account_decode -o out/account_decode target/debug/account_decode
 $ cargo afl fuzz -i in/session_decode -o out/session_decode target/debug/session_decode
+```
+
+### Group Messaging (`group_msg_decrypt`, `group_session_decode`)
+
+`group_msg_decrypt` fuzzes `GroupMessage::from_bytes` and
+`InboundGroupSession::decrypt` against a live session. `group_session_decode`
+fuzzes `InboundGroupSession::deserialize` and `OutboundGroupSession::deserialize`.
+
+`gen_seeds` writes seeds for both, into `in/group_msg_decrypt/` and
+`in/group_session_decode/`. Like the other generated seeds they are listed in
+`.gitignore`.
+
+```bash
+$ cargo run --bin gen_seeds
+$ cargo afl fuzz -i in/group_msg_decrypt -o out/group_msg_decrypt target/debug/group_msg_decrypt
+$ cargo afl fuzz -i in/group_session_decode -o out/group_session_decode target/debug/group_session_decode
 ```

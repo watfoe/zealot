@@ -44,6 +44,26 @@ fn main() {
 
     write("in/account_decode/account.bin", &b_acc.serialize().expect("account"));
     write("in/session_decode/session.bin", &b_ses.serialize().expect("session"));
+
+    // A sender key with messages sent, one of them skipped by the recipient.
+    let mut group = a_acc
+        .create_outbound_group_session(b"seed group")
+        .expect("group session");
+    let key_message = group.share_with(&mut a_ses).expect("share");
+    let mut inbound = b_ses.accept_group_session(&key_message).expect("accept");
+    group.encrypt(b"seed group message 0").expect("encrypt");
+    let group_msg = group.encrypt(b"seed group message 1").expect("encrypt");
+    inbound.decrypt(&group_msg).expect("decrypt");
+
+    write(
+        "in/group_session_decode/outbound.bin",
+        &group.serialize().expect("outbound group session"),
+    );
+    write(
+        "in/group_session_decode/inbound.bin",
+        &inbound.serialize().expect("inbound group session"),
+    );
+    write("in/group_msg_decrypt/message.bin", &group_msg.to_bytes());
 }
 
 fn write(path: &str, bytes: &[u8]) {
