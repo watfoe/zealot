@@ -55,6 +55,30 @@ impl GroupMessage {
 
     /// Deserializes a message from bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        Self::try_from(bytes)
+    }
+
+    /// The data authenticated alongside the ciphertext: everything in the
+    /// message that is not encrypted, plus the session's own associated data.
+    pub(crate) fn associated_data(
+        session_id: &[u8; 32],
+        iteration: u32,
+        session_ad: &[u8; 32],
+    ) -> [u8; 69] {
+        let mut ad = [0u8; 69];
+        ad[0] = MESSAGE_VERSION;
+        ad[1..33].copy_from_slice(session_id);
+        ad[33..37].copy_from_slice(&iteration.to_be_bytes());
+        ad[37..69].copy_from_slice(session_ad);
+
+        ad
+    }
+}
+
+impl TryFrom<&[u8]> for GroupMessage {
+    type Error = Error;
+
+    fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
         let invalid = || Error::Protocol("Invalid group message format".to_string());
 
         let (header, ciphertext) = bytes
@@ -75,22 +99,6 @@ impl GroupMessage {
             signature: signature.try_into().map_err(|_| invalid())?,
             ciphertext: ciphertext.to_vec(),
         })
-    }
-
-    /// The data authenticated alongside the ciphertext: everything in the
-    /// message that is not encrypted, plus the session's own associated data.
-    pub(crate) fn associated_data(
-        session_id: &[u8; 32],
-        iteration: u32,
-        session_ad: &[u8; 32],
-    ) -> [u8; 69] {
-        let mut ad = [0u8; 69];
-        ad[0] = MESSAGE_VERSION;
-        ad[1..33].copy_from_slice(session_id);
-        ad[33..37].copy_from_slice(&iteration.to_be_bytes());
-        ad[37..69].copy_from_slice(session_ad);
-
-        ad
     }
 }
 

@@ -70,6 +70,14 @@ impl RatchetMessage {
 
     /// Deserializes a message from bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        Self::try_from(bytes)
+    }
+}
+
+impl TryFrom<&[u8]> for RatchetMessage {
+    type Error = Error;
+
+    fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
         if bytes.len() < 4 {
             return Err(Error::Protocol("Invalid message format".to_string()));
         }
