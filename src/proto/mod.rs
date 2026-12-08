@@ -1,8 +1,10 @@
+use crate::handshake::{ONE_TIME_PRE_KEY_BYTES_LEN, SIGNED_PRE_KEY_BYTES_LEN};
 use crate::ratchet::{Chain, MessageKey, RatchetState, SkippedKeys};
 use crate::types::X25519Secret;
 use crate::{
-    Account, AccountConfig, DoubleRatchet, Error, IdentityKey, OneTimePreKey,
-    OutboundSessionX3DHKeys, Session, SignedPreKey, X25519PublicKey,
+    Account, AccountConfig, DoubleRatchet, Error, IdentityKey, ML_KEM_1024_CIPHERTEXT_LEN,
+    MlKem1024Ciphertext, OneTimePreKey, OutboundSessionKeys, Session, SignedPreKey,
+    X25519PublicKey,
 };
 use ed25519_dalek::VerifyingKey;
 use prost::Message;
@@ -12,10 +14,16 @@ use zeroize::Zeroize;
 
 include!(concat!(env!("OUT_DIR"), "/zealot.rs"));
 
+/// Current serialization schema version for [`Account`].
+const ACCOUNT_SCHEMA_VERSION: u32 = 2;
+
+/// Current serialization schema version for [`Session`].
+const SESSION_SCHEMA_VERSION: u32 = 2;
+
 impl Account {
     /// Serialize the account to Protocol Buffers format
     pub fn serialize(&self) -> Result<Vec<u8>, Error> {
-        let ik_bytes = self.ik.to_bytes();
+        let mut ik_bytes = self.ik.to_bytes();
         let spk_rotation_secs = self
             .spk_last_rotation
             .duration_since(UNIX_EPOCH)
@@ -24,7 +32,9 @@ impl Account {
 
         let mut spk_keys = BTreeMap::new();
         for key in self.spk_store.iter() {
-            spk_keys.insert(key.id(), key.to_bytes().to_vec());
+            let mut key_bytes = key.to_bytes();
+            spk_keys.insert(key.id(), key_bytes.to_vec());
+            key_bytes.zeroize();
         }
 
         let spk_store = SignedPreKeyStoreProto {
@@ -35,7 +45,9 @@ impl Account {
 
         let mut otpk_keys = BTreeMap::new();
         for (id, key) in self.otpk_store.keys.iter() {
-            otpk_keys.insert(*id, key.to_bytes().to_vec());
+            let mut key_bytes = key.to_bytes();
+            otpk_keys.insert(*id, key_bytes.to_vec());
+            key_bytes.zeroize();
         }
 
         let otpk_store = OneTimePreKeyStoreProto {
@@ -51,111 +63,125 @@ impl Account {
             max_otpks: self.config().max_otpks as u64,
             max_spks: self.config().max_spks as u64,
             protocol_info: self.config().protocol_info.clone(),
+            otpk_lifetime_secs: self.config().otpk_lifetime.as_secs(),
         };
 
-        let account_proto = AccountProto {
-            version: 1, // Current schema version
+        let mut account_proto = AccountProto {
+            version: ACCOUNT_SCHEMA_VERSION,
             ik: ik_bytes.to_vec(),
             spk_store: Some(spk_store),
             spk_last_rotation: spk_rotation_secs,
             otpk_store: Some(otpk_store),
             config: Some(config),
         };
+        ik_bytes.zeroize();
 
         let mut buf = Vec::new();
-        account_proto
-            .encode(&mut buf)
-            .map_err(|err| Error::Serde(format!("Failed to encode account: {err:?}")))?;
+        let encoded = account_proto.encode(&mut buf);
+        zeroize_account_proto(&mut account_proto);
+        encoded.map_err(|err| Error::Serde(format!("Failed to encode account: {err:?}")))?;
 
         Ok(buf)
     }
 
     /// Deserialize an account from Protocol Buffers format
     pub fn deserialize(bytes: &[u8]) -> Result<Self, Error> {
-        let account_proto = AccountProto::decode(bytes)
+        let mut account_proto = AccountProto::decode(bytes)
             .map_err(|err| Error::Serde(format!("Failed to decode account: {err:?}")))?;
 
-        if account_proto.version != 1 {
-            return Err(Error::Serde(format!(
-                "Unsupported schema version: {}",
-                account_proto.version
-            )));
-        }
-
-        if account_proto.ik.len() != 64 {
-            return Err(Error::Serde("Invalid identity key length".to_string()));
-        }
-        let mut ik_bytes = [0u8; 64];
-        ik_bytes.copy_from_slice(&account_proto.ik);
-        let ik = IdentityKey::from(ik_bytes);
-
-        let config = if let Some(config_proto) = account_proto.config {
-            AccountConfig {
-                max_skipped_messages: config_proto.max_skipped_messages,
-                spk_rotation_interval: Duration::from_secs(config_proto.spk_rotation_interval_secs),
-                min_otpks: stored_count(config_proto.min_otpks)?,
-                max_otpks: stored_count(config_proto.max_otpks)?,
-                max_spks: stored_count(config_proto.max_spks)?,
-                protocol_info: config_proto.protocol_info,
-            }
-        } else {
-            return Err(Error::Serde("Missing account config".to_string()));
-        };
-
-        let spk_store = if let Some(store) = account_proto.spk_store {
-            let mut keys = HashMap::with_capacity(store.keys.len());
-            for (id, key_bytes) in store.keys {
-                if key_bytes.len() != 36 {
-                    return Err(Error::Serde("Invalid signed pre-key length".to_string()));
-                }
-                let mut spk_bytes = [0u8; 36];
-                spk_bytes.copy_from_slice(&key_bytes);
-                let spk = SignedPreKey::from(spk_bytes);
-                keys.insert(id, spk);
-            }
-
-            crate::SignedPreKeyStore::from_parts(keys, store.next_id, stored_count(store.max_keys)?)
-                .ok_or_else(|| {
-                    Error::Serde("Signed pre-key store is missing its current key".to_string())
-                })?
-        } else {
-            return Err(Error::Serde("Missing signed-pre-key store".to_string()));
-        };
-
-        let spk_last_rotation = UNIX_EPOCH
-            .checked_add(Duration::from_secs(account_proto.spk_last_rotation))
-            .ok_or_else(|| {
-                Error::Serde("Signed pre-key rotation timestamp out of range".to_string())
-            })?;
-
-        let otpk_store = if let Some(store) = account_proto.otpk_store {
-            let mut keys = HashMap::with_capacity(store.keys.len());
-            for (id, key_bytes) in store.keys {
-                if key_bytes.len() != 37 {
-                    return Err(Error::Serde("Invalid one-time pre-key length".to_string()));
-                }
-                let mut otpk_bytes = [0u8; 37];
-                otpk_bytes.copy_from_slice(&key_bytes);
-                keys.insert(id, OneTimePreKey::from(otpk_bytes));
-            }
-
-            crate::OneTimePreKeyStore {
-                keys,
-                next_id: store.next_id,
-                max_keys: stored_count(store.max_keys)?,
-            }
-        } else {
-            return Err(Error::Serde("Missing one-time pre-key store".to_string()));
-        };
-
-        Ok(Account {
-            ik,
-            spk_store,
-            spk_last_rotation,
-            otpk_store,
-            config,
-        })
+        let result = deserialize_account_proto(&mut account_proto);
+        zeroize_account_proto(&mut account_proto);
+        result
     }
+}
+
+fn zeroize_account_proto(proto: &mut AccountProto) {
+    proto.ik.zeroize();
+    if let Some(store) = proto.spk_store.as_mut() {
+        for bytes in store.keys.values_mut() {
+            bytes.zeroize();
+        }
+    }
+    if let Some(store) = proto.otpk_store.as_mut() {
+        for bytes in store.keys.values_mut() {
+            bytes.zeroize();
+        }
+    }
+}
+
+fn deserialize_account_proto(account_proto: &mut AccountProto) -> Result<Account, Error> {
+    if account_proto.version != ACCOUNT_SCHEMA_VERSION {
+        return Err(Error::Serde(format!(
+            "Unsupported schema version: {}",
+            account_proto.version
+        )));
+    }
+
+    let ik_bytes = stored_bytes::<64>(&account_proto.ik, "identity key")?;
+    let ik = IdentityKey::from(ik_bytes);
+
+    let config = if let Some(config_proto) = account_proto.config.take() {
+        AccountConfig {
+            max_skipped_messages: config_proto.max_skipped_messages,
+            spk_rotation_interval: Duration::from_secs(config_proto.spk_rotation_interval_secs),
+            min_otpks: stored_count(config_proto.min_otpks)?,
+            max_otpks: stored_count(config_proto.max_otpks)?,
+            otpk_lifetime: Duration::from_secs(config_proto.otpk_lifetime_secs),
+            max_spks: stored_count(config_proto.max_spks)?,
+            protocol_info: config_proto.protocol_info,
+        }
+    } else {
+        return Err(Error::Serde("Missing account config".to_string()));
+    };
+
+    let spk_store = if let Some(store) = account_proto.spk_store.as_mut() {
+        let mut keys = HashMap::with_capacity(store.keys.len());
+        for (&id, key_bytes) in store.keys.iter_mut() {
+            let spk_bytes =
+                stored_bytes::<SIGNED_PRE_KEY_BYTES_LEN>(key_bytes, "signed pre-key")?;
+            key_bytes.zeroize();
+            keys.insert(id, SignedPreKey::from(spk_bytes));
+        }
+
+        crate::SignedPreKeyStore::from_parts(keys, store.next_id, stored_count(store.max_keys)?)
+            .ok_or_else(|| {
+                Error::Serde("Signed pre-key store is missing its current key".to_string())
+            })?
+    } else {
+        return Err(Error::Serde("Missing signed-pre-key store".to_string()));
+    };
+
+    let spk_last_rotation = UNIX_EPOCH
+        .checked_add(Duration::from_secs(account_proto.spk_last_rotation))
+        .ok_or_else(|| {
+            Error::Serde("Signed pre-key rotation timestamp out of range".to_string())
+        })?;
+
+    let otpk_store = if let Some(store) = account_proto.otpk_store.as_mut() {
+        let mut keys = HashMap::with_capacity(store.keys.len());
+        for (&id, key_bytes) in store.keys.iter_mut() {
+            let otpk_bytes =
+                stored_bytes::<ONE_TIME_PRE_KEY_BYTES_LEN>(key_bytes, "one-time pre-key")?;
+            key_bytes.zeroize();
+            keys.insert(id, OneTimePreKey::from(otpk_bytes));
+        }
+
+        crate::OneTimePreKeyStore {
+            keys,
+            next_id: store.next_id,
+            max_keys: stored_count(store.max_keys)?,
+        }
+    } else {
+        return Err(Error::Serde("Missing one-time pre-key store".to_string()));
+    };
+
+    Ok(Account {
+        ik,
+        spk_store,
+        spk_last_rotation,
+        otpk_store,
+        config,
+    })
 }
 
 /// Converts a count read from a serialized blob, rejecting one that does not
@@ -167,10 +193,11 @@ fn stored_count(value: u64) -> Result<usize, Error> {
 impl Session {
     pub fn serialize(&self) -> Result<Vec<u8>, Error> {
         let session_proto = SessionProto {
+            version: SESSION_SCHEMA_VERSION,
             session_id: self.session_id.clone(),
             peer_ik_public: self.peer_ik_public.to_bytes().to_vec(),
             ratchet: Some(serialize_ratchet(&self.ratchet)),
-            x3dh_keys: self.x3dh_keys.as_ref().map(|keys| keys.serialize()),
+            handshake_keys: self.handshake_keys.as_ref().map(|keys| keys.serialize()),
             peer_signing_key_public: self.peer_signing_key_public.to_bytes().to_vec(),
         };
 
@@ -186,20 +213,19 @@ impl Session {
         let session_proto = SessionProto::decode(bytes)
             .map_err(|err| Error::Serde(format!("Failed to decode session: {err:?}")))?;
 
-        if session_proto.peer_ik_public.len() != 32 {
-            return Err(Error::Serde(
-                "Invalid public peer identity key length".to_string(),
-            ));
+        if session_proto.version != SESSION_SCHEMA_VERSION {
+            return Err(Error::Serde(format!(
+                "Unsupported session schema version: {}",
+                session_proto.version
+            )));
         }
-        let mut ik_public_bytes = [0u8; 32];
-        ik_public_bytes.copy_from_slice(&session_proto.peer_ik_public);
-        let peer_ik_public = X25519PublicKey::from(ik_public_bytes);
 
-        let signing_key_bytes =
-            <[u8; 32]>::try_from(session_proto.peer_signing_key_public.as_slice())
-                .map_err(|_| Error::Serde("Invalid peer signing key length".to_string()))?;
-        let peer_signing_key_public = VerifyingKey::from_bytes(&signing_key_bytes)
-            .map_err(|_| Error::Serde("Invalid peer signing key".to_string()))?;
+        let peer_ik_public = X25519PublicKey::from(stored_bytes::<32>(
+            &session_proto.peer_ik_public,
+            "public peer identity key",
+        )?);
+        let peer_signing_key_public =
+            stored_verifying_key(&session_proto.peer_signing_key_public, "peer signing key")?;
 
         let ratchet = if let Some(ratchet_proto) = session_proto.ratchet {
             deserialize_ratchet(ratchet_proto)?
@@ -207,45 +233,44 @@ impl Session {
             return Err(Error::Serde("Missing ratchet data".to_string()));
         };
 
-        let x3dh_keys = if let Some(x3dh_keys_proto) = session_proto.x3dh_keys {
-            Some(OutboundSessionX3DHKeys::deserialize(x3dh_keys_proto)?)
-        } else {
-            None
-        };
+        let handshake_keys = session_proto
+            .handshake_keys
+            .map(OutboundSessionKeys::deserialize)
+            .transpose()?;
 
         Ok(Session {
             session_id: session_proto.session_id,
             peer_ik_public,
             peer_signing_key_public,
             ratchet,
-            x3dh_keys,
+            handshake_keys,
         })
     }
 }
 
-impl OutboundSessionX3DHKeys {
-    pub fn serialize(&self) -> OutboundSessionX3dhKeysProto {
-        OutboundSessionX3dhKeysProto {
+impl OutboundSessionKeys {
+    pub fn serialize(&self) -> OutboundSessionKeysProto {
+        OutboundSessionKeysProto {
             spk_id: self.spk_id,
             otpk_id: self.otpk_id,
             ephemeral_key_public: self.ephemeral_key_public.to_bytes().to_vec(),
+            kem_ciphertext: self.kem_ciphertext.as_bytes().to_vec(),
         }
     }
 
-    pub fn deserialize(proto: OutboundSessionX3dhKeysProto) -> Result<Self, Error> {
-        if proto.ephemeral_key_public.len() != 32 {
-            return Err(Error::Serde(
-                "Invalid Ephemeral public key length".to_string(),
-            ));
-        }
+    pub fn deserialize(proto: OutboundSessionKeysProto) -> Result<Self, Error> {
+        let ephemeral_bytes =
+            stored_bytes::<32>(&proto.ephemeral_key_public, "ephemeral public key")?;
+        let kem_ciphertext = MlKem1024Ciphertext::from(stored_bytes::<ML_KEM_1024_CIPHERTEXT_LEN>(
+            &proto.kem_ciphertext,
+            "ML-KEM-1024 ciphertext",
+        )?);
 
-        let mut bytes = [0u8; 32];
-        bytes.copy_from_slice(&proto.ephemeral_key_public);
-
-        Ok(OutboundSessionX3DHKeys {
+        Ok(OutboundSessionKeys {
             spk_id: proto.spk_id,
             otpk_id: proto.otpk_id,
-            ephemeral_key_public: X25519PublicKey::from(bytes),
+            ephemeral_key_public: X25519PublicKey::from(ephemeral_bytes),
+            kem_ciphertext,
         })
     }
 }
@@ -470,46 +495,43 @@ fn deserialize_ratchet(proto: RatchetProto) -> Result<DoubleRatchet, Error> {
     })
 }
 
+/// Reads a fixed-length field of a serialized blob.
+fn stored_bytes<const N: usize>(bytes: &[u8], what: &str) -> Result<[u8; N], Error> {
+    <[u8; N]>::try_from(bytes).map_err(|_| Error::Serde(format!("Invalid {what} length")))
+}
+
+fn stored_verifying_key(bytes: &[u8], what: &str) -> Result<VerifyingKey, Error> {
+    VerifyingKey::from_bytes(&stored_bytes(bytes, what)?)
+        .map_err(|_| Error::Serde(format!("Invalid {what}")))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::AccountProto;
-    use crate::{Account, AccountConfig, Error, Session, X3DHPublicKeys};
+    use super::{AccountProto, SessionProto};
+    use crate::{Account, AccountConfig, Error, PreKeyBundle, Session};
     use prost::Message;
     use std::time::Duration;
 
-    fn create_test_x3dh_keys(account: &Account) -> X3DHPublicKeys {
+    fn create_test_bundle(account: &mut Account) -> PreKeyBundle {
         let bundle = account.prekey_bundle();
-        let otpk = bundle
-            .otpks_public
-            .iter()
-            .next()
-            .map(|(id, key)| (*id, key.to_bytes()));
-        X3DHPublicKeys::try_from(
-            bundle.ik_public.to_bytes(),
-            bundle.signing_key_public.to_bytes(),
-            (bundle.spk_public.0, bundle.spk_public.1.to_bytes()),
-            bundle.signature.to_bytes(),
-            otpk,
-        )
-        .unwrap()
+        let otpk = bundle.otpks.values().next().cloned();
+        PreKeyBundle::new(bundle.identity, bundle.spk, otpk)
     }
 
     fn create_a_b_sessions() -> (Session, Session) {
         let a_acc = Account::new(None);
         let mut b_acc = Account::new(None);
 
-        let b_x3dh_keys = create_test_x3dh_keys(&b_acc);
+        let b_bundle = create_test_bundle(&mut b_acc);
 
-        let a_ses = a_acc.create_outbound_session(&b_x3dh_keys).unwrap();
-        let outbound_x3dh_keys = a_ses.x3dh_keys.as_ref().unwrap();
+        let mut a_ses = a_acc.create_outbound_session(&b_bundle).unwrap();
+        let first_msg = a_ses.encrypt(b"init").unwrap();
+        let outbound_keys = a_ses.handshake_keys().unwrap().clone();
 
-        let b_ses = b_acc
-            .create_inbound_session(
-                a_acc.ik_public(),
-                a_acc.signing_key_public(),
-                outbound_x3dh_keys,
-            )
+        let (b_ses, plaintext) = b_acc
+            .create_inbound_session(&a_acc.identity_public(), &outbound_keys, &first_msg)
             .unwrap();
+        assert_eq!(plaintext, b"init");
 
         (a_ses, b_ses)
     }
@@ -521,38 +543,66 @@ mod tests {
             spk_rotation_interval: Duration::from_secs(24 * 60 * 60 * 3), // 3 days
             min_otpks: 15,
             max_otpks: 75,
+            otpk_lifetime: Duration::from_secs(24 * 60 * 60 * 10),
             max_spks: 20,
             protocol_info: b"Test-Protocol".to_vec(),
         };
-        let account = Account::new(Some(config));
+        let mut account = Account::new(Some(config));
+        let published = account.prekey_bundle();
+        assert_eq!(published.otpks.len(), 75);
 
         let ser = account.serialize().unwrap();
-        let deser = Account::deserialize(&ser).unwrap();
+        let mut deser = Account::deserialize(&ser).unwrap();
 
-        // Verify core functionality is preserved
         assert_eq!(account.ik_public().as_bytes(), deser.ik_public().as_bytes());
         assert_eq!(account.config().protocol_info, deser.config().protocol_info);
+        assert_eq!(account.config().otpk_lifetime, deser.config().otpk_lifetime);
         assert_eq!(account.otpk_store.count(), deser.otpk_store.count());
+
+        // Published flag survives round-trip so prekey_bundle() does not re-list old OTPKs.
+        let deser_bundle = deser.prekey_bundle();
+        assert!(deser_bundle.otpks.is_empty());
+        assert_eq!(published.spk.kem_public, deser_bundle.spk.kem_public);
+    }
+
+    #[test]
+    fn test_account_deserialize_rejects_v1_schema() {
+        let account = Account::new(None);
+        let v1 = reencode(&account, |proto| {
+            proto.version = 1;
+        });
+        assert!(matches!(Account::deserialize(&v1), Err(Error::Serde(_))));
+    }
+
+    #[test]
+    fn test_session_deserialize_rejects_unknown_version() {
+        let (a_ses, _) = create_a_b_sessions();
+        let mut proto = SessionProto::decode(a_ses.serialize().unwrap().as_slice()).unwrap();
+        proto.version = 1;
+        let mut tampered = Vec::new();
+        proto.encode(&mut tampered).unwrap();
+
+        assert!(matches!(
+            Session::deserialize(&tampered),
+            Err(Error::Serde(_))
+        ));
     }
 
     #[test]
     fn test_session_serde_preserves_functionality() {
         let (mut a_ses, mut b_ses) = create_a_b_sessions();
 
-        // Exchange messages before serde
         let msg1 = "Hello!";
         let ciphertext1 = a_ses.encrypt(msg1.as_bytes()).unwrap();
         let plaintext1 = b_ses.decrypt(&ciphertext1).unwrap();
         assert_eq!(String::from_utf8(plaintext1).unwrap(), msg1);
 
-        // Serialize both sessions
         let a_ser_ses = a_ses.serialize().unwrap();
         let b_ser_ses = b_ses.serialize().unwrap();
 
         let mut a_deser_ses = Session::deserialize(&a_ser_ses).unwrap();
         let mut b_deser_ses = Session::deserialize(&b_ser_ses).unwrap();
 
-        // Verify sessions work after restoration
         let msg2 = "Hello again";
         let ciphertext2 = a_deser_ses.encrypt(msg2.as_bytes()).unwrap();
         let plaintext2 = b_deser_ses.decrypt(&ciphertext2).unwrap();
@@ -563,21 +613,17 @@ mod tests {
     fn test_out_of_order_messages_with_serde() {
         let (mut a_ses, mut b_ses) = create_a_b_sessions();
 
-        // Alice sends multiple messages
         let msgs = ["Message 1", "Message 2", "Message 3"];
         let ciphertexts: Vec<_> = msgs
             .iter()
             .map(|msg| a_ses.encrypt(msg.as_bytes()).unwrap())
             .collect();
 
-        // Bob receives first message
         let _ = b_ses.decrypt(&ciphertexts[0]).unwrap();
 
-        // Serialize Bob's session with pending messages
         let b_ser_ses = b_ses.serialize().unwrap();
         let mut b_deser_ses = Session::deserialize(&b_ser_ses).unwrap();
 
-        // Receive messages out of order in restored session
         let plaintext3 = b_deser_ses.decrypt(&ciphertexts[2]).unwrap();
         assert_eq!(String::from_utf8(plaintext3).unwrap(), msgs[2]);
 
@@ -586,22 +632,39 @@ mod tests {
     }
 
     #[test]
-    fn test_session_x3dh_keys_lifecycle() {
+    fn test_session_handshake_keys_lifecycle() {
         let a_acc = Account::new(None);
-        let b_acc = Account::new(None);
-        let b_x3dh_keys = create_test_x3dh_keys(&b_acc);
+        let mut b_acc = Account::new(None);
+        let b_bundle = create_test_bundle(&mut b_acc);
 
-        let a_ses = a_acc.create_outbound_session(&b_x3dh_keys).unwrap();
-
-        // Session should have X3DH keys initially
-        assert!(a_ses.x3dh_keys.is_some());
+        let a_ses = a_acc.create_outbound_session(&b_bundle).unwrap();
+        assert!(a_ses.handshake_keys().is_some());
 
         let a_ser_ses = a_ses.serialize().unwrap();
         let mut a_deser_ses = Session::deserialize(&a_ser_ses).unwrap();
+        assert_eq!(a_deser_ses.handshake_keys(), a_ses.handshake_keys());
 
-        // Mark as established and verify keys are cleared
         a_deser_ses.mark_as_established();
-        assert!(a_deser_ses.x3dh_keys.is_none());
+        assert!(a_deser_ses.handshake_keys().is_none());
+    }
+
+    #[test]
+    fn test_deserialized_session_rejects_bad_kem_ciphertext_length() {
+        let a_acc = Account::new(None);
+        let mut b_acc = Account::new(None);
+        let a_ses = a_acc
+            .create_outbound_session(&create_test_bundle(&mut b_acc))
+            .unwrap();
+
+        let mut proto = SessionProto::decode(a_ses.serialize().unwrap().as_slice()).unwrap();
+        proto.handshake_keys.as_mut().unwrap().kem_ciphertext = vec![0u8; 32];
+        let mut tampered = Vec::new();
+        proto.encode(&mut tampered).unwrap();
+
+        assert!(matches!(
+            Session::deserialize(&tampered),
+            Err(Error::Serde(_))
+        ));
     }
 
     #[test]
@@ -630,7 +693,6 @@ mod tests {
             dh_pair: vec![0u8; 32],
         };
 
-        // A state with no skipped keys deserializes cleanly.
         assert!(
             super::deserialize_ratchet(RatchetProto {
                 state: Some(valid_state()),
@@ -640,7 +702,6 @@ mod tests {
             .is_ok()
         );
 
-        // A truncated header key must return an error.
         assert!(
             super::deserialize_ratchet(RatchetProto {
                 state: Some(valid_state()),
@@ -654,7 +715,6 @@ mod tests {
             .is_err()
         );
 
-        // A truncated message key must be rejected.
         assert!(
             super::deserialize_ratchet(RatchetProto {
                 state: Some(valid_state()),
@@ -700,7 +760,6 @@ mod tests {
     fn test_session_serde_output_is_deterministic() {
         let (mut a_ses, mut b_ses) = create_a_b_sessions();
 
-        // Leave skipped message keys behind: send several, deliver only the last.
         let msgs: Vec<_> = (0..5)
             .map(|i| a_ses.encrypt(format!("m{i}").as_bytes()).unwrap())
             .collect();
@@ -725,7 +784,6 @@ mod tests {
     fn test_deserialize_does_not_allocate_from_stored_capacities() {
         let account = Account::new(None);
 
-        // These used to be passed straight to `HashMap::with_capacity`.
         let spk = reencode(&account, |proto| {
             proto.spk_store.as_mut().unwrap().max_keys = u64::MAX;
         });
@@ -760,19 +818,21 @@ mod tests {
             spk_rotation_interval: Duration::ZERO,
             ..AccountConfig::default()
         }));
-        let first = account.prekey_bundle().spk_public;
-        let (second_id, second_public, _) = account.rotate_spk().unwrap();
+        let first = account.prekey_bundle().spk;
+        let second = account.rotate_spk().unwrap();
 
-        let restored = Account::deserialize(&account.serialize().unwrap()).unwrap();
+        let mut restored = Account::deserialize(&account.serialize().unwrap()).unwrap();
 
+        assert_eq!(restored.prekey_bundle().spk, second);
         assert_eq!(
-            restored.prekey_bundle().spk_public,
-            (second_id, second_public)
+            restored.spk_store.get(first.id).map(|spk| spk.dh_public()),
+            Some(first.dh_public),
+            "a retired signed pre-key must survive a round trip"
         );
         assert_eq!(
-            restored.spk_store.get(first.0).map(|spk| spk.public_key()),
-            Some(first.1),
-            "a retired signed pre-key must survive a round trip"
+            restored.spk_store.get(first.id).map(|spk| spk.kem_public()),
+            Some(first.kem_public),
+            "a retired signed pre-key's KEM half must survive a round trip"
         );
     }
 
@@ -780,7 +840,6 @@ mod tests {
     fn test_failed_decrypt_leaves_the_session_untouched() {
         let (mut a_ses, mut b_ses) = create_a_b_sessions();
 
-        // Get both directions going, and leave B with a skipped key.
         b_ses.decrypt(&a_ses.encrypt(b"hello").unwrap()).unwrap();
         a_ses.decrypt(&b_ses.encrypt(b"hi").unwrap()).unwrap();
         let skipped = a_ses.encrypt(b"skipped").unwrap();
@@ -794,11 +853,9 @@ mod tests {
             message
         };
 
-        // On the current chain, three messages ahead.
         a_ses.encrypt(b"gap").unwrap();
         a_ses.encrypt(b"gap").unwrap();
         let ahead = a_ses.encrypt(b"ahead").unwrap();
-        // A message B already holds a skipped key for.
         let late = skipped.clone();
 
         let before = b_ses.serialize().unwrap();
@@ -819,7 +876,6 @@ mod tests {
         );
         assert_eq!(b_ses.serialize().unwrap(), before);
 
-        // A message that would trigger a DH ratchet step on A.
         let ratchets = b_ses.encrypt(b"new chain").unwrap();
         let before = a_ses.serialize().unwrap();
         assert_eq!(
@@ -828,7 +884,6 @@ mod tests {
         );
         assert_eq!(a_ses.serialize().unwrap(), before);
 
-        // Every genuine message still decrypts afterwards.
         assert_eq!(a_ses.decrypt(&ratchets).unwrap(), b"new chain");
         assert_eq!(b_ses.decrypt(&ahead).unwrap(), b"ahead");
         assert_eq!(b_ses.decrypt(&late).unwrap(), b"skipped");
@@ -850,11 +905,8 @@ mod tests {
 
     #[test]
     fn test_deserialize_rejects_malformed_peer_signing_key() {
-        use super::SessionProto;
-
         let (a_ses, _) = create_a_b_sessions();
         let mut proto = SessionProto::decode(a_ses.serialize().unwrap().as_slice()).unwrap();
-        // Missing entirely, and present but the wrong length.
         for bytes in [Vec::new(), vec![0u8; 31]] {
             proto.peer_signing_key_public = bytes;
             let mut tampered = Vec::new();

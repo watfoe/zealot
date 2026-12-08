@@ -1,13 +1,13 @@
 # zealot
 
-A Rust implementation of the Signal Protocol for secure, end-to-end encrypted messaging, including X3DH (Extended Triple Diffie-Hellman) key agreement and the Double Ratchet algorithm for message encryption.
+A Rust implementation of the Signal Protocol for secure, end-to-end encrypted messaging, including hybrid post-quantum key agreement (PQXDH: X25519 + ML-KEM-1024) and the Double Ratchet algorithm for message encryption.
 
 ## Features
 
-- **X3DH Key Agreement**: Establishes shared secrets between parties asynchronously
-- **Double Ratchet Algorithm**: Provides forward secrecy and break-in recovery
-- **Identity Key Management**: Long-term identity keys for authentication
-- **Pre-Key Bundles**: Signed pre-keys and one-time pre-keys for session establishment
+- **Hybrid Post-Quantum Key Agreement (PQXDH)**: Establishes shared secrets between parties asynchronously using X25519 combined with ML-KEM-1024 (FIPS 203)
+- **Double Ratchet Algorithm**: Provides forward secrecy, break-in recovery, and encrypted message headers
+- **Bound Identity Keys**: Ed25519 signing keys cryptographically self-certify their paired X25519 identity keys without breaking plausible deniability
+- **Hybrid Pre-Key Bundles**: Signed pre-keys (X25519 + last-resort ML-KEM-1024) and signed one-time pre-keys (X25519 + ML-KEM-1024)
 - **Independent Session Management**: Sessions can be managed separately from accounts
 - **Granular Serialization**: Accounts and sessions can be serialized independently
 - **Concurrent Message Processing**: Multiple sessions can encrypt/decrypt concurrently
@@ -16,16 +16,17 @@ A Rust implementation of the Signal Protocol for secure, end-to-end encrypted me
 
 This implementation provides:
 
+- **Post-Quantum Handshake Confidentiality**: Protects initial session establishment against harvest-now-decrypt-later attacks via hybrid X25519 + ML-KEM-1024
 - **Forward Secrecy**: Compromise of current keys doesn't compromise past messages
 - **Break-in Recovery**: Compromise of current keys doesn't compromise future messages
-- **Authentication**: Verification of message sender identity
+- **Authentication**: Verification of message sender identity (Ed25519-to-X25519 binding + authenticated initial message)
 - **Asynchronous Operation**: Secure communication even when recipients are offline
 - **Plausible Deniability**: Messages cannot be cryptographically proven to come from a specific sender
 
 ## Usage Example
 
 ```rust
-use zealot::{Account, AccountConfig, X3DHPublicKeys};
+use zealot::{Account, AccountConfig, PreKeyBundle};
 use std::time::Duration;
 
 // Create Alice's account
@@ -33,77 +34,95 @@ let config = AccountConfig {
     spk_rotation_interval: Duration::from_secs(7 * 24 * 60 * 60), // 1 week
     min_otpks: 5,
     max_otpks: 10,
+    otpk_lifetime: Duration::from_secs(14 * 24 * 60 * 60), // 2 weeks
     max_spks: 2,
     max_skipped_messages: 10,
     protocol_info: b"com.example.secureapp".to_vec(),
 };
-let mut alice = Account::new(Some(config.clone()));
+let alice = Account::new(Some(config.clone()));
 
 // Create Bob's account
-let mut bob = Account::new(Some(config)); // Use default config
+let mut bob = Account::new(Some(config));
 
-// Bob publishes his pre-key bundle: his identity key, his signed pre-key, and
-// the pool of one-time pre-keys he currently has available.
+// Bob publishes his pre-key bundle: his self-certified public identity, his
+// hybrid signed pre-key (X25519 + last-resort ML-KEM-1024), and his pool of
+// unpublished signed hybrid one-time pre-keys.
 let bob_bundle = bob.prekey_bundle();
 
 // A server holds that bundle and answers each fetch with a single one-time
 // pre-key claimed from the pool, never handing the same one out twice. That
 // allocation is what makes a one-time pre-key one-time, and it belongs to
 // your transport rather than to this crate, so you assemble the result here.
-let (otpk_id, otpk_public) = bob_bundle
-    .otpks_public
-    .iter()
+let claimed_otpk = bob_bundle
+    .otpks
+    .values()
     .next()
-    .map(|(id, key)| (*id, key.to_bytes()))
     .expect("Bob published at least one one-time pre-key");
 
-let bob_x3dh_keys = X3DHPublicKeys::try_from(
-    bob_bundle.ik_public.to_bytes(),
-    bob_bundle.signing_key_public.to_bytes(),
-    (bob_bundle.spk_public.0, bob_bundle.spk_public.1.to_bytes()),
-    bob_bundle.signature.to_bytes(),
-    Some((otpk_id, otpk_public)),
-).expect("Bob's bundle should be well formed");
+let bob_prekey_bundle = PreKeyBundle::try_from_bytes(
+    (
+        bob_bundle.identity.dh_public.to_bytes(),
+        bob_bundle.identity.signing_public.to_bytes(),
+        bob_bundle.identity.binding_signature.to_bytes(),
+    ),
+    (
+        bob_bundle.spk.id,
+        bob_bundle.spk.dh_public.to_bytes(),
+        bob_bundle.spk.kem_public.as_bytes(),
+        bob_bundle.spk.signature.to_bytes(),
+    ),
+    Some((
+        claimed_otpk.id,
+        claimed_otpk.dh_public.to_bytes(),
+        claimed_otpk.kem_public.as_bytes(),
+        claimed_otpk.signature.to_bytes(),
+    )),
+)
+.expect("Bob's bundle should be well formed");
 
-// Alice creates a session with Bob
-let mut alice_session = alice.create_outbound_session(&bob_x3dh_keys)
+// Alice creates a session with Bob and encrypts her initial message.
+let mut alice_session = alice
+    .create_outbound_session(&bob_prekey_bundle)
     .expect("Failed to create session");
-
-// Bob processes Alice's session initiation
-let outbound_x3dh_keys = alice_session.x3dh_keys().unwrap();
-let mut bob_session = bob.create_inbound_session(
-    alice.ik_public(),
-    alice.signing_key_public(),
-    &outbound_x3dh_keys
-).unwrap();
-
-// Alice encrypts a message
 let message = "Hello Bob! This is a secure message.";
-let encrypted_message = alice_session.encrypt(message.as_bytes())
+let encrypted_message = alice_session
+    .encrypt(message.as_bytes())
     .expect("Encryption failed");
 
-// Bob decrypts the message
-let decrypted_message = bob_session.decrypt(&encrypted_message)
-    .expect("Decryption failed");
+// Bob authenticates Alice's identity binding and decrypts the initial message
+// BEFORE consuming the one-time pre-key.
+let outbound_keys = alice_session.handshake_keys().unwrap().clone();
+let (mut bob_session, decrypted_message) = bob
+    .create_inbound_session(
+        &alice.identity_public(),
+        &outbound_keys,
+        &encrypted_message,
+    )
+    .expect("Inbound session creation failed");
 
 assert_eq!(String::from_utf8(decrypted_message).unwrap(), message);
+
+// Subsequent messages flow over the established Double Ratchet session.
+let reply = bob_session.encrypt(b"Hi Alice!").expect("Reply failed");
+assert_eq!(alice_session.decrypt(&reply).unwrap(), b"Hi Alice!");
 ```
 
 ## Protocol Details
 
 This implementation follows the Signal Protocol specifications:
 
-- [X3DH Key Agreement Protocol](https://signal.org/docs/specifications/x3dh/)
+- [PQXDH Key Agreement Protocol](https://signal.org/docs/specifications/pqxdh/)
 - [Double Ratchet Algorithm](https://signal.org/docs/specifications/doubleratchet/)
 
 ## Security Considerations
 
 While this library implements the cryptographic protocols correctly, secure messaging applications should also consider:
 
-- **Key Verification**: Out-of-band verification of identity keys. An identity is *two* keys, the X25519 key (`ik_public`) and the Ed25519 key (`signing_key_public`), and neither vouches for the other, so a fingerprint or safety number must cover both. A session reports the pair it is bound to through `Session::peer_ik_public` and `Session::peer_signing_key_public`
-- **Secure Storage**: Protection of private keys and session state
-- **Metadata Protection**: Encrypting or minimizing metadata
-- **Perfect Forward Secrecy**: Regular key rotation and session refresh
+- **Key Verification**: Out-of-band verification of identity keys. An account's Ed25519 signing key (`signing_key_public`) cryptographically self-certifies its paired X25519 key (`ik_public`) via `IdentityKeyPublic::binding_signature`, which both sides verify during session setup. A safety number should still pin `Session::peer_signing_key_public` (and optionally `Session::peer_ik_public`) against the expected contact.
+- **Last-Resort Replay Deduplication**: When a handshake falls back to the signed pre-key (`otpk_id` is `None`), no one-time key is consumed. Applications must deduplicate incoming handshakes by `Session::session_id` for at least the signed pre-key retention window.
+- **One-Time Pre-Key Replenishment**: Pass the server's remaining unclaimed key count into `Account::replenish_otpks(server_remaining)` so abandoned claims never starve the pool.
+- **Secure Storage**: Protection of private keys and session state.
+- **Metadata Protection**: Encrypting or minimizing transport metadata.
 
 ## End-to-End Encryption Architecture
 

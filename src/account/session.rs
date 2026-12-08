@@ -1,44 +1,48 @@
-use crate::X25519PublicKey;
-use crate::{DoubleRatchet, Error, RatchetMessage};
+use crate::{DoubleRatchet, Error, MlKem1024Ciphertext, RatchetMessage, X25519PublicKey};
 use ed25519_dalek::VerifyingKey;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// X3DH Key materials that were used to establish this outbound session by `Alice`.
+/// Initial handshake key material produced by Alice when establishing an
+/// outbound session.
 ///
-/// Share this with the recipient `Bob` so that they can create an inbound session.
-/// Once they have established a session. Mark this session as established with:
+/// Share this with the recipient (Bob) so they can create the matching inbound
+/// session. Once Bob has responded and the session is established, clear it
+/// with:
 ///
 /// ```text
 /// session.mark_as_established();
 /// ```
 ///
-/// This transforms the session into a more compact format for serialization. Subsequent messages
-/// to `Bob` can also then omit this.
-#[derive(Clone, Copy)]
-pub struct OutboundSessionX3DHKeys {
-    /// ID of `Bob's` the signed pre-key used in X3DH key agreement.
+/// Clearing the handshake keys shrinks the serialized session by ~1.6 KB and
+/// allows subsequent messages to omit the initial setup payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutboundSessionKeys {
+    /// ID of Bob's signed pre-key used in the handshake.
     pub spk_id: u32,
-    /// ID of `Bob's` one-time pre-key used in X3DH key agreement.
+    /// ID of Bob's one-time pre-key used in the handshake, if one was available.
     pub otpk_id: Option<u32>,
-    /// Ephemeral public key from X3DH key agreement.
+    /// Initiator's ephemeral X25519 public key.
     pub ephemeral_key_public: X25519PublicKey,
+    /// ML-KEM-1024 ciphertext encapsulated to Bob's one-time pre-key (when
+    /// `otpk_id` is `Some`) or last-resort signed pre-key (when `otpk_id` is `None`).
+    pub kem_ciphertext: MlKem1024Ciphertext,
 }
 
 /// Represents an established secure communication channel using the Signal Protocol.
-/// Encapsulates a Double Ratchet instance along with metadata about the session.
 ///
-/// Sessions are typically created after a successful X3DH key agreement and
-/// are used to encrypt and decrypt messages between the two parties.
+/// Encapsulates a Double Ratchet instance along with metadata about the session.
+/// Sessions are created after a successful hybrid PQXDH handshake and are used
+/// to encrypt and decrypt messages between the two parties.
 pub struct Session {
-    /// A probabilistically, globally unique identifier for this session.
+    /// A probabilistically globally unique identifier for this session.
     pub(crate) session_id: String,
-    /// Peer's public IdentityKey used to establish this session
+    /// Peer's public X25519 identity key used to establish this session.
     pub(crate) peer_ik_public: X25519PublicKey,
     /// Peer's public Ed25519 identity key this session is bound to.
     pub(crate) peer_signing_key_public: VerifyingKey,
     pub(crate) ratchet: DoubleRatchet,
-    /// X3DH Key materials that were used to establish this outbound session by `Alice`.
-    pub(crate) x3dh_keys: Option<OutboundSessionX3DHKeys>,
+    /// Handshake material used to establish this outbound session by Alice.
+    pub(crate) handshake_keys: Option<OutboundSessionKeys>,
 }
 
 impl Session {
@@ -48,14 +52,14 @@ impl Session {
         peer_ik_public: X25519PublicKey,
         peer_signing_key_public: VerifyingKey,
         ratchet: DoubleRatchet,
-        x3dh_keys: Option<OutboundSessionX3DHKeys>,
+        handshake_keys: Option<OutboundSessionKeys>,
     ) -> Self {
         Self {
             session_id,
             peer_ik_public,
             peer_signing_key_public,
             ratchet,
-            x3dh_keys,
+            handshake_keys,
         }
     }
 
@@ -69,9 +73,10 @@ impl Session {
         self.ratchet.decrypt(message)
     }
 
-    /// Marks this session as established end-to-end.
+    /// Marks this session as established end-to-end, discarding the initial
+    /// handshake material.
     pub fn mark_as_established(&mut self) {
-        self.x3dh_keys = None;
+        self.handshake_keys = None;
     }
 
     /// Returns the identifier for this session.
@@ -91,7 +96,7 @@ impl Session {
     /// Returns the peer's public Ed25519 identity key this session is bound
     /// to.
     ///
-    /// For an outbound session this is the key that signed the pre-key the
+    /// For an outbound session this is the key that signed the pre-keys the
     /// session was built from, taken from the bundle as it was received. For
     /// an inbound session it is the key the initiator was said to hold. Either
     /// way the session only works if the peer bound the same keys, but that
@@ -102,9 +107,10 @@ impl Session {
         self.peer_signing_key_public
     }
 
-    /// Returns X3DH Key materials that were used to establish this outbound session by `Alice`.
-    pub fn x3dh_keys(&self) -> Option<OutboundSessionX3DHKeys> {
-        self.x3dh_keys
+    /// Returns the initial handshake key material produced when creating this
+    /// outbound session, if it has not yet been marked as established.
+    pub fn handshake_keys(&self) -> Option<&OutboundSessionKeys> {
+        self.handshake_keys.as_ref()
     }
 }
 
@@ -112,7 +118,7 @@ impl Zeroize for Session {
     fn zeroize(&mut self) {
         self.session_id.zeroize();
         self.ratchet.zeroize();
-        self.x3dh_keys = None;
+        self.handshake_keys = None;
     }
 }
 

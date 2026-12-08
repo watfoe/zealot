@@ -8,8 +8,8 @@
 mod types;
 pub use types::*;
 
-mod x3dh;
-pub use x3dh::*;
+mod handshake;
+pub use handshake::*;
 
 mod ratchet;
 pub use ratchet::*;
