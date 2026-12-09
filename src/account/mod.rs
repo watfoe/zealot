@@ -87,6 +87,12 @@ impl Account {
         self.spk_store.get_current()
     }
 
+    /// Returns the signed public view of the current signed pre-key without
+    /// modifying one-time pre-key publication state.
+    pub fn spk_public(&self) -> SignedPreKeyPublic {
+        self.spk().public(&self.ik)
+    }
+
     /// Returns the configuration for this account.
     pub fn config(&self) -> &AccountConfig {
         &self.config
@@ -802,5 +808,16 @@ mod tests {
                 .is_err(),
             "a spent otpk must not be reusable"
         );
+    }
+
+    #[test]
+    fn test_spk_public_does_not_mark_otpks_published() {
+        let mut account = Account::new(None);
+        let spk = account.spk_public();
+        assert!(spk.verify(&account.ik_public().signing_public).is_ok());
+
+        let bundle = account.prekey_bundle();
+        assert_eq!(bundle.spk, spk);
+        assert_eq!(bundle.otpks.len(), account.config().max_otpks);
     }
 }

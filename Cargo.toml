@@ -32,12 +32,12 @@ ed25519-dalek = { version = "3.0.0", features = ["rand_core", "zeroize"] }
 hkdf = "0.13"
 hmac = "0.13"
 libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["mlkem1024"] }
-prost = "0.14.3"
-rand = { version = "0.10.2", default-features = false, features = ["sys_rng"] }
-sha2 = "0.11"
-thiserror = "2.0.20"
+prost = "0.14.6"
+rand = { version = "0.10.5", default-features = false, features = ["sys_rng"] }
+sha2 = "0.11.3"
+thiserror = "2.0.21"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets", "zeroize"] }
-zeroize = { version = "1.9.0", features = ["derive"] }
+zeroize = { version = "1.9.2", features = ["derive"] }
 
 [build-dependencies]
-prost-build = "0.14.4"
+prost-build = "0.14.6"
